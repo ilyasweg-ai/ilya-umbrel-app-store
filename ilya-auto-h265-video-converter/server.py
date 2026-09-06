@@ -13,7 +13,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, unquote
 
-APP_VERSION = "0.3.3"
+APP_VERSION = "0.3.4"
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 DB_PATH = os.path.join(DATA_DIR, "app.sqlite")
 SETTINGS_PATH = os.path.join(DATA_DIR, "settings.json")
@@ -95,6 +95,7 @@ DEFAULT_SETTINGS = {
     "copy_metadata": True,
     "copy_chapters": True,
     "faststart": True,
+    # 0 means a sensible automatic budget: 90% of CPU threads available to the container.
     "ffmpeg_threads": 0,
     "max_retries": 1,
     "move_failed_after_retries": True,
@@ -158,6 +159,25 @@ def normalize_settings_inplace(s):
             s[key] = DEFAULT_SETTINGS[key]
     for key in ["worker_enabled", "auto_convert_enabled", "use_failed_path", "use_temp_path", "preserve_input_folder", "scale_if_too_large", "copy_metadata", "copy_chapters", "faststart", "move_failed_after_retries", "delete_source_after_success", "auto_safe_retry", "safe_remux_to_mp4", "allow_mkv_fallback"]:
         s[key] = bool(s.get(key, DEFAULT_SETTINGS[key]))
+
+
+def available_cpu_threads():
+    """Return the CPU threads this container is allowed to use."""
+    try:
+        affinity = os.sched_getaffinity(0)
+        if affinity:
+            return len(affinity)
+    except (AttributeError, OSError):
+        pass
+    return max(1, int(os.cpu_count() or 1))
+
+
+def resolved_ffmpeg_threads(settings):
+    """Use an explicit setting, or reserve roughly 10% of CPU for Umbrel."""
+    requested = int(settings.get("ffmpeg_threads", 0) or 0)
+    if requested > 0:
+        return requested
+    return max(1, int(available_cpu_threads() * 0.9))
 
 
 def to_container_path(path):
@@ -916,9 +936,11 @@ def build_ffmpeg_cmd(src, tmp, settings, info, safe=False, no_audio=False):
     if safe and not no_audio and settings.get("audio_mode") != "none":
         cmd += ["-af", "aresample=async=1000:first_pts=0"]
     cmd += ["-c:v", str(settings.get("video_encoder", "libx265"))]
-    threads = int(settings.get("ffmpeg_threads", 0) or 0)
-    if threads > 0:
-        cmd += ["-threads", str(threads)]
+    threads = resolved_ffmpeg_threads(settings)
+    cmd += ["-threads", str(threads)]
+    if str(settings.get("video_encoder", "libx265")) == "libx265":
+        # libx265 owns its own worker pool; configure it alongside FFmpeg's threads.
+        cmd += ["-x265-params", f"pools={threads}"]
     cmd += ["-preset", str(settings.get("preset", "medium")), "-crf", str(settings.get("crf", 24)), "-pix_fmt", str(settings.get("pixel_format", "yuv420p"))]
     if not no_audio and settings.get("audio_mode") != "none":
         if settings.get("audio_mode") == "copy" and not safe:
@@ -1312,7 +1334,7 @@ INDEX_HTML = r"""
 <script>
 let settingsCache={}, browserTarget=null, browserMode='dir', browserCurrent='', previewData=null;
 const colors=['#22d3ee','#22c55e','#f59e0b','#ef4444','#60a5fa','#a78bfa','#f472b6','#fb923c','#84cc16','#14b8a6','#e879f9','#facc15'];
-const tips={input_path:'Файл или папка, откуда приложение будет брать видео. Можно выбрать /media для внешних дисков Umbrel или /host для всей системы.',output_path:'Папка, куда складывать готовые файлы. Лучше выбирать отдельную папку, чтобы не смешивать исходники и результат.',auto_convert_enabled:'Если выключено, приложение не начнёт конвертировать автоматически. Можно только сканировать и смотреть предпросмотр.',worker_enabled:'Фоновый обработчик. Обычно должен быть включён. Если выключить, очередь не будет выполняться.',allowed_extensions:'Форматы файлов, которые будут реально взяты в очередь. Проще выбрать их галками после анализа папки.',process_codecs:'Именно эти кодеки будут заново перекодированы в H.265. Обычно: h264,mpeg4,vp9,av1,unknown. НЕ добавляй сюда hevc/h265, если не хочешь повторно жать уже готовые H.265. Для HEVC есть отдельная настройка ниже.',hevc_action:'Что делать с уже готовыми H.265/HEVC, если они не больше лимита разрешения. Пропускать = вообще не трогать. Переносить/копировать/hardlink = действие без перекодирования. Если HEVC больше лимита и включено уменьшение, он будет перекодирован только для уменьшения.',max_width:'Максимальная ширина итогового видео. Если исходник меньше, он не увеличивается.',max_height:'Максимальная высота итогового видео. Если исходник меньше, он не увеличивается.',crf:'Главный параметр качества H.265. Меньше число = выше качество и больше размер. Обычно 22-26.',preset:'Скорость кодирования. Medium — нормальный баланс. Slow может жать лучше, но медленнее.',audio_mode:'Что делать со звуком. AAC 160k — самый совместимый вариант для MP4.',audio_bitrate:'Битрейт звука при AAC. Обычно 128k-192k достаточно.',delete_source_after_success:'Опасная настройка: удалять исходник после успешной конвертации. Лучше держать выключенной.',use_failed_path:'Если включено, битые файлы после ошибок будут уходить в карантин.',failed_path:'Папка карантина для файлов, которые не удалось обработать.',use_temp_path:'Обычно не нужно. Если выключено, временный файл создаётся рядом с итоговым и потом переименовывается.',temp_path:'Отдельная временная папка. Нужна редко: например, если хочешь писать временные файлы на другой диск.',filter_min_width:'Фильтр по исходному видео. 0 = не учитывать.',filter_max_width:'Фильтр по исходному видео. 0 = не учитывать.',filter_min_height:'Фильтр по исходному видео. 0 = не учитывать.',filter_max_height:'Фильтр по исходному видео. 0 = не учитывать.',min_duration_seconds:'Минимальная длительность исходника. 0 = не учитывать.',max_duration_seconds:'Максимальная длительность исходника. 0 = не учитывать.',min_size_mb:'Минимальный размер файла. 0 = не учитывать.',max_size_mb:'Максимальный размер файла. 0 = не учитывать.',include_pattern:'Брать только файлы, в пути которых есть этот текст. Пусто = не использовать.',exclude_pattern:'Не брать файлы, в пути которых есть этот текст. Пусто = не использовать.',ffmpeg_threads:'Количество потоков FFmpeg. 0 = автоматически. Можно ограничить, чтобы меньше грузить CPU.',max_retries:'Сколько раз пробовать файл после ошибки. Обычно 1, чтобы не было бесконечной долбёжки.',auto_safe_retry:'Если обычный MP4 падает, попробовать безопасный режим для битых таймкодов/аудио.',safe_remux_to_mp4:'После безопасного MKV попробовать переложить результат обратно в MP4.',allow_mkv_fallback:'Если MP4 не получается, разрешить оставить MKV. Выключи, если Umbrel плохо показывает MKV.',extra_ffmpeg_args:'Дополнительные аргументы FFmpeg. Лучше не трогать, если не понимаешь.'};
+const tips={input_path:'Файл или папка, откуда приложение будет брать видео. Можно выбрать /media для внешних дисков Umbrel или /host для всей системы.',output_path:'Папка, куда складывать готовые файлы. Лучше выбирать отдельную папку, чтобы не смешивать исходники и результат.',auto_convert_enabled:'Если выключено, приложение не начнёт конвертировать автоматически. Можно только сканировать и смотреть предпросмотр.',worker_enabled:'Фоновый обработчик. Обычно должен быть включён. Если выключить, очередь не будет выполняться.',allowed_extensions:'Форматы файлов, которые будут реально взяты в очередь. Проще выбрать их галками после анализа папки.',process_codecs:'Именно эти кодеки будут заново перекодированы в H.265. Обычно: h264,mpeg4,vp9,av1,unknown. НЕ добавляй сюда hevc/h265, если не хочешь повторно жать уже готовые H.265. Для HEVC есть отдельная настройка ниже.',hevc_action:'Что делать с уже готовыми H.265/HEVC, если они не больше лимита разрешения. Пропускать = вообще не трогать. Переносить/копировать/hardlink = действие без перекодирования. Если HEVC больше лимита и включено уменьшение, он будет перекодирован только для уменьшения.',max_width:'Максимальная ширина итогового видео. Если исходник меньше, он не увеличивается.',max_height:'Максимальная высота итогового видео. Если исходник меньше, он не увеличивается.',crf:'Главный параметр качества H.265. Меньше число = выше качество и больше размер. Обычно 22-26.',preset:'Скорость кодирования. Medium — нормальный баланс. Slow может жать лучше, но медленнее.',audio_mode:'Что делать со звуком. AAC 160k — самый совместимый вариант для MP4.',audio_bitrate:'Битрейт звука при AAC. Обычно 128k-192k достаточно.',delete_source_after_success:'Опасная настройка: удалять исходник после успешной конвертации. Лучше держать выключенной.',use_failed_path:'Если включено, битые файлы после ошибок будут уходить в карантин.',failed_path:'Папка карантина для файлов, которые не удалось обработать.',use_temp_path:'Обычно не нужно. Если выключено, временный файл создаётся рядом с итоговым и потом переименовывается.',temp_path:'Отдельная временная папка. Нужна редко: например, если хочешь писать временные файлы на другой диск.',filter_min_width:'Фильтр по исходному видео. 0 = не учитывать.',filter_max_width:'Фильтр по исходному видео. 0 = не учитывать.',filter_min_height:'Фильтр по исходному видео. 0 = не учитывать.',filter_max_height:'Фильтр по исходному видео. 0 = не учитывать.',min_duration_seconds:'Минимальная длительность исходника. 0 = не учитывать.',max_duration_seconds:'Максимальная длительность исходника. 0 = не учитывать.',min_size_mb:'Минимальный размер файла. 0 = не учитывать.',max_size_mb:'Фильтр по исходному видео. 0 = не учитывать.',include_pattern:'Брать только файлы, в пути которых есть этот текст. Пусто = не использовать.',exclude_pattern:'Не брать файлы, в пути которых есть этот текст. Пусто = не использовать.',ffmpeg_threads:'Потоки для FFmpeg и H.265. 0 = 90% доступных процессорных потоков; у Umbrel с 16 потоками это 14. Укажи число только если хочешь вручную ограничить нагрузку.',max_retries:'Сколько раз пробовать файл после ошибки. Обычно 1, чтобы не было бесконечной долбёжки.',auto_safe_retry:'Если обычный MP4 падает, попробовать безопасный режим для битых таймкодов/аудио.',safe_remux_to_mp4:'После безопасного MKV попробовать переложить результат обратно в MP4.',allow_mkv_fallback:'Если MP4 не получается, разрешить оставить MKV. Выключи, если Umbrel плохо показывает MKV.',extra_ffmpeg_args:'Дополнительные аргументы FFmpeg. Лучше не трогать, если не понимаешь.'};
 const statusRu={pending:'ожидает',waiting_file_copy:'ждём окончания копирования',probing:'читаем параметры',converting:'конвертация',success:'готово',failed:'ошибка',failed_terminal:'ошибка без повтора',moved_to_failed:'в карантине',skipped:'пропущено',skip_ok:'уже готово',moved_already_hevc:'H.265 перенесён',copied_already_hevc:'H.265 скопирован',hardlinked_already_hevc:'H.265 hardlink'};
 function st(s){return statusRu[s]||s||''} function esc(s){return String(s==null?'':s).replace(/[&<>\"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;'}[c]||c))} function jsq(s){return JSON.stringify(String(s==null?'':s))} function fmtPath(p){return esc(p||'')}
 async function getJson(u){let r=await fetch(u);return await r.json()} async function postJson(u,d){let r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(d||{})});return await r.json()} async function apiPost(u){await postJson(u,{});await refresh()}
