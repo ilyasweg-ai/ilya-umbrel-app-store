@@ -1,0 +1,2576 @@
+services:
+  app_proxy:
+    environment:
+      APP_HOST: ilya-disk-status_server_1
+      APP_PORT: 8080
+
+  server:
+    image: python:3.12-alpine
+    restart: on-failure
+    pid: host
+    ports:
+      - "127.0.0.1:18764:18764"
+    volumes:
+      - /:/hostroot:ro,rslave
+      - ${UMBREL_ROOT}:/umbrel-root:ro
+      - ${UMBREL_ROOT}/app-data/ilya-disk-status/data:/data
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/server.py <<'PY'
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from urllib.parse import urlparse, parse_qs, unquote
+        import json
+        import os
+        import re
+        import sqlite3
+        import threading
+        import time
+        import uuid
+
+        APP_VERSION = "1.7.0"
+        HOSTROOT = "/hostroot"
+        SYSTEM_PATH = "/umbrel-root"
+        HOST_UMBREL_ROOT = "${UMBREL_ROOT}".rstrip("/")
+        HOST_EXTERNAL_ROOT = HOST_UMBREL_ROOT + "/external"
+
+        DATA_DIR = "/data"
+        DB_PATH = DATA_DIR + "/history.sqlite"
+
+        # Tiered history:
+        # raw samples: every 1 sec, keep 24 hours
+        # 10 sec samples: keep 7 days
+        # 60 sec samples: keep 30 days
+        SAMPLE_INTERVAL_SEC = 1
+        RAW_KEEP_SEC = 24 * 3600
+        TIER10_KEEP_SEC = 7 * 24 * 3600
+        TIER60_KEEP_SEC = 30 * 24 * 3600
+        COMPACT_INTERVAL_SEC = 60
+        DEFAULT_TOP_SCAN_TIMEOUT_SEC = 25
+
+        NETWORK_FS_TYPES = {
+            "cifs", "smb3", "nfs", "nfs4", "fuse.sshfs", "sshfs",
+            "fuse.rclone", "rclone", "davfs", "fuse.davfs", "fuse.webdav",
+            "9p", "virtiofs"
+        }
+
+        SKIP_PREFIXES = (
+            "/proc", "/sys", "/dev", "/run", "/tmp", "/boot",
+            "/var/lib/docker", "/var/lib/containerd",
+            "/data/docker", "/data/data/docker", "/data/data/volumes"
+        )
+
+        db_lock = threading.Lock()
+        jobs_lock = threading.Lock()
+        cache_lock = threading.Lock()
+        io_lock = threading.Lock()
+
+        top_jobs = {}
+        last_sample_ts = 0
+        last_compact_ts = 0
+        latest_payload = None
+        prev_io_states = {}
+        io_window_states = {}
+        prev_fs_states = {}
+        fs_window_states = {}
+        IO_SMOOTH_WINDOW_SEC = 8
+
+
+        def now_ts():
+            return int(time.time())
+
+
+        def decode_path(value):
+            return (
+                value
+                .replace("\\040", " ")
+                .replace("\\011", "\t")
+                .replace("\\012", "\n")
+                .replace("\\134", "\\")
+            )
+
+
+        def is_under(path, parent):
+            parent = parent.rstrip("/")
+            return path == parent or path.startswith(parent + "/")
+
+
+        def container_path(host_path):
+            return HOSTROOT if host_path == "/" else HOSTROOT + host_path
+
+
+        def gib(value):
+            return round(value / 1073741824, 1)
+
+
+        def mib(value):
+            return round(value / 1048576, 2)
+
+
+        def disk_key(kind, host_path, source=""):
+            raw = kind + "|" + host_path + "|" + source
+            return re.sub(r"[^a-zA-Z0-9_.-]+", "_", raw).strip("_")[:180]
+
+
+        def parse_mountinfo(path):
+            out = []
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    for line in f:
+                        parts = line.strip().split()
+                        if len(parts) < 10 or "-" not in parts:
+                            continue
+                        sep = parts.index("-")
+                        mount_point = decode_path(parts[4])
+                        fs_type = parts[sep + 1] if len(parts) > sep + 1 else ""
+                        source = decode_path(parts[sep + 2]) if len(parts) > sep + 2 else ""
+                        out.append({
+                            "mount_point": mount_point,
+                            "fs_type": fs_type,
+                            "source": source,
+                        })
+            except Exception:
+                pass
+            return out
+
+
+        def host_mounts():
+            mounts = parse_mountinfo("/proc/1/mountinfo")
+            if not mounts:
+                mounts = parse_mountinfo("/proc/self/mountinfo")
+            return mounts
+
+
+        def find_mount_for_path(mounts, host_path):
+            best = None
+            for mount in mounts:
+                mp = mount.get("mount_point", "")
+                if not mp:
+                    continue
+                if is_under(host_path, mp):
+                    if best is None or len(mp) > len(best.get("mount_point", "")):
+                        best = mount
+            return best or {}
+
+
+        def is_network_mount(mount):
+            fs_type = mount.get("fs_type", "")
+            source = mount.get("source", "")
+            mount_point = mount.get("mount_point", "")
+
+            if not mount_point or mount_point == "/":
+                return False
+
+            for prefix in SKIP_PREFIXES:
+                if is_under(mount_point, prefix):
+                    return False
+
+            if fs_type in NETWORK_FS_TYPES:
+                return True
+
+            if fs_type.startswith("fuse.") and any(x in fs_type for x in ("rclone", "sshfs", "dav", "webdav")):
+                return True
+
+            if source.startswith("//"):
+                return True
+
+            if ":" in source and fs_type in ("nfs", "nfs4", "fuse.sshfs", "sshfs"):
+                return True
+
+            return False
+
+
+        def name_from_path(path):
+            base = os.path.basename(path.rstrip("/")) or path
+            return re.sub(r"\s+\(\d+\)$", "", base)
+
+
+        def stat_card(name, host_path, kind, source="", fs_type=""):
+            path = container_path(host_path)
+            st_path = os.stat(path)
+            st = os.statvfs(path)
+
+            total = st.f_blocks * st.f_frsize
+            free = st.f_bavail * st.f_frsize
+            used = total - free
+            percent = round((used / total) * 100, 1) if total else 0
+
+            key = disk_key(kind, host_path, source or fs_type or name)
+
+            return {
+                "key": key,
+                "name": name,
+                "kind": kind,
+                "host_path": host_path,
+                "path": path,
+                "source": source,
+                "fs_type": fs_type,
+                "mounted": True,
+                "device_id": st_path.st_dev,
+                "total_bytes": total,
+                "used_bytes": used,
+                "free_bytes": free,
+                "total_gb": gib(total),
+                "used_gb": gib(used),
+                "free_gb": gib(free),
+                "percent": percent,
+            }
+
+
+        def add_unique(cards, seen_host_paths, seen_signatures, card):
+            host_path = card.get("host_path", "")
+            signature = (
+                card.get("kind", ""),
+                card.get("source", ""),
+                card.get("fs_type", ""),
+                card.get("device_id", ""),
+            )
+
+            if host_path and host_path in seen_host_paths:
+                return
+
+            if card.get("kind") in ("external", "network") and signature in seen_signatures:
+                return
+
+            cards.append(card)
+
+            if host_path:
+                seen_host_paths.add(host_path)
+
+            if card.get("kind") in ("external", "network"):
+                seen_signatures.add(signature)
+
+
+        def external_mounts(mounts):
+            result = []
+            for mount in mounts:
+                mount_point = mount.get("mount_point", "")
+                if not mount_point:
+                    continue
+                if mount_point == HOST_EXTERNAL_ROOT:
+                    continue
+                if is_under(mount_point, HOST_EXTERNAL_ROOT):
+                    result.append(mount)
+
+            result.sort(key=lambda x: x.get("mount_point", ""))
+            return result
+
+
+        def visible_external_mounts(mounts):
+            result = []
+            for mount in external_mounts(mounts):
+                if is_network_mount(mount):
+                    continue
+                mount_point = mount["mount_point"]
+                path = container_path(mount_point)
+                if not os.path.ismount(path):
+                    continue
+                result.append(mount)
+            return result
+
+
+        def hidden_external_folders(mounts):
+            hidden = []
+            mounted_paths = set(m["mount_point"] for m in external_mounts(mounts))
+            ext_container = container_path(HOST_EXTERNAL_ROOT)
+
+            try:
+                if os.path.isdir(ext_container):
+                    for name in sorted(os.listdir(ext_container)):
+                        host_path = HOST_EXTERNAL_ROOT + "/" + name
+                        path = os.path.join(ext_container, name)
+
+                        if os.path.isdir(path) and host_path not in mounted_paths:
+                            hidden.append({
+                                "name": name,
+                                "host_path": host_path,
+                            })
+            except Exception:
+                pass
+
+            return hidden
+
+
+        def read_diskstats():
+            stats = {}
+            try:
+                with open("/proc/diskstats", "r", encoding="utf-8") as f:
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) < 14:
+                            continue
+
+                        name = parts[2]
+
+                        try:
+                            reads = int(parts[3])
+                            sectors_read = int(parts[5])
+                            writes = int(parts[7])
+                            sectors_written = int(parts[9])
+                            io_ms = int(parts[12])
+                        except Exception:
+                            continue
+
+                        stats[name] = {
+                            "reads": reads,
+                            "writes": writes,
+                            "read_bytes": sectors_read * 512,
+                            "write_bytes": sectors_written * 512,
+                            "io_ms": io_ms,
+                        }
+            except Exception:
+                pass
+            return stats
+
+
+        def source_to_device_name(source):
+            if not source or not source.startswith("/dev/"):
+                return ""
+
+            if source.startswith("/dev/mapper/"):
+                try:
+                    real = os.path.realpath(HOSTROOT + source)
+                    base = os.path.basename(real)
+                    if base:
+                        return base
+                except Exception:
+                    pass
+
+            return os.path.basename(source)
+
+
+        def compute_io_rates(reader="sampler"):
+            current = read_diskstats()
+            ts = time.time()
+            rates = {}
+
+            with io_lock:
+                state = prev_io_states.get(reader, {})
+                prev_diskstats = state.get("stats")
+                prev_diskstats_ts = state.get("ts")
+
+                if prev_diskstats and prev_diskstats_ts:
+                    dt = max(0.001, ts - prev_diskstats_ts)
+
+                    reader_windows = io_window_states.setdefault(reader, {})
+
+                    for dev, cur in current.items():
+                        prev = prev_diskstats.get(dev)
+                        if not prev:
+                            continue
+
+                        read_delta = max(0, cur["read_bytes"] - prev.get("read_bytes", 0))
+                        write_delta = max(0, cur["write_bytes"] - prev.get("write_bytes", 0))
+                        reads_delta = max(0, cur["reads"] - prev.get("reads", 0))
+                        writes_delta = max(0, cur["writes"] - prev.get("writes", 0))
+                        io_ms_delta = max(0, cur["io_ms"] - prev.get("io_ms", 0))
+
+                        raw = {
+                            "read_mbps": read_delta / dt / 1048576,
+                            "write_mbps": write_delta / dt / 1048576,
+                            "read_iops": reads_delta / dt,
+                            "write_iops": writes_delta / dt,
+                            "io_util_percent": min(100, io_ms_delta / (dt * 10)),
+                        }
+
+                        window = reader_windows.setdefault(dev, [])
+                        window.append((ts, raw))
+                        cutoff = ts - IO_SMOOTH_WINDOW_SEC
+                        while window and window[0][0] < cutoff:
+                            window.pop(0)
+
+                        def avg(metric):
+                            if not window:
+                                return 0
+                            return sum(item[1].get(metric, 0) for item in window) / len(window)
+
+                        rates[dev] = {
+                            "io_device": dev,
+                            "io_available": True,
+
+                            # Smoothed values shown in UI and written to history.
+                            "read_mbps": round(avg("read_mbps"), 3),
+                            "write_mbps": round(avg("write_mbps"), 3),
+                            "read_iops": round(avg("read_iops"), 1),
+                            "write_iops": round(avg("write_iops"), 1),
+                            "io_util_percent": round(avg("io_util_percent"), 1),
+
+                            # Raw values kept for diagnostics/future UI if needed.
+                            "raw_read_mbps": round(raw["read_mbps"], 3),
+                            "raw_write_mbps": round(raw["write_mbps"], 3),
+                            "raw_io_util_percent": round(raw["io_util_percent"], 1),
+
+                            "interval_sec": round(dt, 3),
+                            "smooth_window_sec": IO_SMOOTH_WINDOW_SEC,
+                            "smooth_samples": len(window),
+                        }
+
+                prev_io_states[reader] = {"stats": current, "ts": ts}
+
+            return rates
+
+
+        def compute_fs_growth_rates(cards, reader="sampler"):
+            ts = time.time()
+            rates = {}
+
+            with io_lock:
+                prev = prev_fs_states.get(reader, {})
+                windows = fs_window_states.setdefault(reader, {})
+
+                for card in cards:
+                    key = card.get("key")
+                    if not key or not card.get("mounted") or card.get("error"):
+                        continue
+
+                    used_bytes = card.get("used_bytes")
+                    if used_bytes is None:
+                        continue
+
+                    old = prev.get(key)
+                    if old:
+                        dt = max(0.001, ts - old.get("ts", ts))
+                        delta = used_bytes - old.get("used_bytes", used_bytes)
+
+                        # This is what looks like copy/upload speed in Umbrel Files or Windows:
+                        # occupied filesystem space growth per second.
+                        file_write_raw = max(0, delta) / dt / 1048576
+                        file_delete_raw = max(0, -delta) / dt / 1048576
+
+                        window = windows.setdefault(key, [])
+                        window.append((ts, file_write_raw, file_delete_raw))
+                        cutoff = ts - IO_SMOOTH_WINDOW_SEC
+                        while window and window[0][0] < cutoff:
+                            window.pop(0)
+
+                        if window:
+                            file_write = sum(x[1] for x in window) / len(window)
+                            file_delete = sum(x[2] for x in window) / len(window)
+                        else:
+                            file_write = 0
+                            file_delete = 0
+
+                        rates[key] = {
+                            "file_write_mbps": round(file_write, 3),
+                            "file_write_mbps_raw": round(file_write_raw, 3),
+                            "file_delete_mbps": round(file_delete, 3),
+                            "fs_interval_sec": round(dt, 3),
+                            "fs_smooth_samples": len(window),
+                        }
+
+                    prev[key] = {"used_bytes": used_bytes, "ts": ts}
+
+                prev_fs_states[reader] = prev
+
+            return rates
+
+
+        def attach_io(cards, reader="sampler"):
+            block_rates = compute_io_rates(reader)
+            fs_rates = compute_fs_growth_rates(cards, reader)
+
+            for card in cards:
+                source = card.get("source", "")
+                dev = source_to_device_name(source)
+                block = block_rates.get(dev) if dev else None
+                fs = fs_rates.get(card.get("key"), {})
+
+                file_write = fs.get("file_write_mbps", 0)
+
+                if block:
+                    block_read = block.get("read_mbps", 0)
+                    block_write = block.get("write_mbps", 0)
+
+                    # User-facing write speed:
+                    # When occupied space is growing, this matches Umbrel/Windows copy progress better.
+                    # If not growing, fallback to real block-device writeback.
+                    if file_write >= 0.05:
+                        shown_write = file_write
+                        write_mode = "copy/files"
+                    else:
+                        shown_write = block_write
+                        write_mode = "disk/block"
+
+                    card.update({
+                        "io_device": dev,
+                        "io_available": True,
+                        "read_mbps": round(block_read, 3),
+                        "write_mbps": round(shown_write, 3),
+                        "write_mode": write_mode,
+                        "block_read_mbps": round(block_read, 3),
+                        "block_write_mbps": round(block_write, 3),
+                        "file_write_mbps": round(file_write, 3),
+                        "file_write_mbps_raw": fs.get("file_write_mbps_raw", 0),
+                        "file_delete_mbps": fs.get("file_delete_mbps", 0),
+                        "read_iops": block.get("read_iops", 0),
+                        "write_iops": block.get("write_iops", 0),
+                        "io_util_percent": block.get("io_util_percent", 0),
+                        "raw_read_mbps": block.get("raw_read_mbps", 0),
+                        "raw_write_mbps": block.get("raw_write_mbps", 0),
+                        "raw_io_util_percent": block.get("raw_io_util_percent", 0),
+                        "interval_sec": block.get("interval_sec", 0),
+                        "smooth_window_sec": IO_SMOOTH_WINDOW_SEC,
+                        "smooth_samples": block.get("smooth_samples", 0),
+                        "fs_interval_sec": fs.get("fs_interval_sec", 0),
+                        "fs_smooth_samples": fs.get("fs_smooth_samples", 0),
+                    })
+                else:
+                    card.update({
+                        "io_device": dev,
+                        "io_available": False,
+                        "read_mbps": 0,
+                        "write_mbps": round(file_write, 3),
+                        "write_mode": "copy/files" if file_write >= 0.05 else "none",
+                        "block_read_mbps": 0,
+                        "block_write_mbps": 0,
+                        "file_write_mbps": round(file_write, 3),
+                        "file_write_mbps_raw": fs.get("file_write_mbps_raw", 0),
+                        "file_delete_mbps": fs.get("file_delete_mbps", 0),
+                        "read_iops": 0,
+                        "write_iops": 0,
+                        "io_util_percent": 0,
+                        "interval_sec": 0,
+                        "smooth_window_sec": IO_SMOOTH_WINDOW_SEC,
+                        "smooth_samples": 0,
+                        "fs_interval_sec": fs.get("fs_interval_sec", 0),
+                        "fs_smooth_samples": fs.get("fs_smooth_samples", 0),
+                    })
+
+            return cards
+
+
+        def collect_disks(reader="sampler"):
+            cards = []
+            seen_host_paths = set()
+            seen_signatures = set()
+            mounts = host_mounts()
+
+            try:
+                system_mount = find_mount_for_path(mounts, HOST_UMBREL_ROOT)
+                system_source = system_mount.get("source", "")
+                system_fs_type = system_mount.get("fs_type", "")
+
+                system_card = {
+                    **stat_card("UMBREL_DATA", HOST_UMBREL_ROOT, "system", source=system_source, fs_type=system_fs_type),
+                    "path": SYSTEM_PATH,
+                }
+                add_unique(cards, seen_host_paths, seen_signatures, system_card)
+            except Exception as err:
+                cards.append({
+                    "key": disk_key("system", HOST_UMBREL_ROOT, "system"),
+                    "name": "UMBREL_DATA",
+                    "kind": "system",
+                    "host_path": HOST_UMBREL_ROOT,
+                    "mounted": False,
+                    "error": str(err),
+                })
+
+            for mount in visible_external_mounts(mounts):
+                mount_point = mount["mount_point"]
+                try:
+                    card = stat_card(
+                        name_from_path(mount_point),
+                        mount_point,
+                        "external",
+                        source=mount.get("source", ""),
+                        fs_type=mount.get("fs_type", ""),
+                    )
+                    add_unique(cards, seen_host_paths, seen_signatures, card)
+                except Exception as err:
+                    cards.append({
+                        "key": disk_key("external", mount_point, mount.get("source", "")),
+                        "name": name_from_path(mount_point),
+                        "kind": "external",
+                        "host_path": mount_point,
+                        "source": mount.get("source", ""),
+                        "fs_type": mount.get("fs_type", ""),
+                        "mounted": False,
+                        "error": str(err),
+                    })
+
+            for mount in sorted([m for m in mounts if is_network_mount(m)], key=lambda x: x.get("mount_point", "")):
+                mount_point = mount["mount_point"]
+                path = container_path(mount_point)
+
+                try:
+                    if not os.path.exists(path):
+                        continue
+
+                    card = stat_card(
+                        name_from_path(mount_point),
+                        mount_point,
+                        "network",
+                        source=mount.get("source", ""),
+                        fs_type=mount.get("fs_type", ""),
+                    )
+                    add_unique(cards, seen_host_paths, seen_signatures, card)
+                except Exception as err:
+                    cards.append({
+                        "key": disk_key("network", mount_point, mount.get("source", "")),
+                        "name": name_from_path(mount_point),
+                        "kind": "network",
+                        "host_path": mount_point,
+                        "source": mount.get("source", ""),
+                        "fs_type": mount.get("fs_type", ""),
+                        "mounted": False,
+                        "error": str(err),
+                    })
+
+            attach_io(cards, reader)
+            return cards, hidden_external_folders(mounts)
+
+
+        def sample_columns_sql():
+            return """
+                ts integer not null,
+                disk_key text not null,
+                name text,
+                kind text,
+                host_path text,
+                source text,
+                fs_type text,
+                total_gb real,
+                used_gb real,
+                free_gb real,
+                percent real,
+                read_mbps real,
+                write_mbps real,
+                read_iops real,
+                write_iops real,
+                io_util_percent real
+            """
+
+
+        def ensure_table_columns(conn, table_name):
+            existing_cols = {row[1] for row in conn.execute(f"pragma table_info({table_name})").fetchall()}
+            wanted = [
+                ("read_mbps", "real"),
+                ("write_mbps", "real"),
+                ("read_iops", "real"),
+                ("write_iops", "real"),
+                ("io_util_percent", "real"),
+            ]
+            for col, col_type in wanted:
+                if col not in existing_cols:
+                    conn.execute(f"alter table {table_name} add column {col} {col_type}")
+
+
+        def init_db():
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                for table_name in ("samples", "samples_10s", "samples_60s"):
+                    conn.execute(f"create table if not exists {table_name} ({sample_columns_sql()})")
+                    ensure_table_columns(conn, table_name)
+                    conn.execute(f"create index if not exists idx_{table_name}_time on {table_name}(ts)")
+                    conn.execute(f"create index if not exists idx_{table_name}_key_ts on {table_name}(disk_key, ts)")
+
+                conn.execute("""
+                    create table if not exists disk_state (
+                        disk_key text primary key,
+                        name text,
+                        kind text,
+                        host_path text,
+                        source text,
+                        fs_type text,
+                        first_seen integer,
+                        last_seen integer,
+                        last_changed integer,
+                        last_total_gb real,
+                        last_used_gb real,
+                        last_free_gb real,
+                        last_percent real
+                    )
+                """)
+
+                conn.execute("""
+                    create table if not exists app_meta (
+                        key text primary key,
+                        value text
+                    )
+                """)
+                conn.commit()
+                conn.close()
+
+
+        def insert_sample_row(conn, table_name, ts, card):
+            conn.execute(
+                f"""
+                insert into {table_name}
+                (ts,disk_key,name,kind,host_path,source,fs_type,total_gb,used_gb,free_gb,percent,read_mbps,write_mbps,read_iops,write_iops,io_util_percent)
+                values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    ts, card.get("key"), card.get("name"), card.get("kind"), card.get("host_path"),
+                    card.get("source"), card.get("fs_type"), card.get("total_gb"),
+                    card.get("used_gb"), card.get("free_gb"), card.get("percent"),
+                    card.get("read_mbps", 0), card.get("write_mbps", 0),
+                    card.get("read_iops", 0), card.get("write_iops", 0),
+                    card.get("io_util_percent", 0),
+                )
+            )
+
+
+        def save_sample(cards):
+            global last_sample_ts
+            ts = now_ts()
+            if ts - last_sample_ts < SAMPLE_INTERVAL_SEC:
+                return
+
+            last_sample_ts = ts
+
+            with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                for card in cards:
+                    if not card.get("mounted") or card.get("error"):
+                        continue
+
+                    key = card["key"]
+                    row = conn.execute(
+                        "select first_seen,last_changed,last_total_gb,last_used_gb,last_free_gb,last_percent from disk_state where disk_key=?",
+                        (key,)
+                    ).fetchone()
+
+                    first_seen = ts
+                    last_changed = ts
+
+                    if row:
+                        first_seen = row[0] or ts
+                        last_changed = row[1] or ts
+                        prev_total = row[2]
+                        prev_used = row[3]
+                        prev_free = row[4]
+                        prev_percent = row[5]
+
+                        changed = (
+                            prev_total is None or
+                            abs((prev_used or 0) - card["used_gb"]) >= 0.1 or
+                            abs((prev_free or 0) - card["free_gb"]) >= 0.1 or
+                            abs((prev_percent or 0) - card["percent"]) >= 0.1
+                        )
+
+                        if not changed:
+                            last_changed = row[1] or ts
+
+                    insert_sample_row(conn, "samples", ts, card)
+
+                    conn.execute(
+                        """
+                        insert into disk_state
+                        (disk_key,name,kind,host_path,source,fs_type,first_seen,last_seen,last_changed,last_total_gb,last_used_gb,last_free_gb,last_percent)
+                        values (?,?,?,?,?,?,?,?,?,?,?,?,?)
+                        on conflict(disk_key) do update set
+                          name=excluded.name,
+                          kind=excluded.kind,
+                          host_path=excluded.host_path,
+                          source=excluded.source,
+                          fs_type=excluded.fs_type,
+                          last_seen=excluded.last_seen,
+                          last_changed=excluded.last_changed,
+                          last_total_gb=excluded.last_total_gb,
+                          last_used_gb=excluded.last_used_gb,
+                          last_free_gb=excluded.last_free_gb,
+                          last_percent=excluded.last_percent
+                        """,
+                        (
+                            key, card.get("name"), card.get("kind"), card.get("host_path"),
+                            card.get("source"), card.get("fs_type"), first_seen, ts, last_changed,
+                            card.get("total_gb"), card.get("used_gb"), card.get("free_gb"), card.get("percent")
+                        )
+                    )
+
+                conn.commit()
+                conn.close()
+
+
+        def aggregate_into(conn, src_table, dst_table, bucket_sec, start_ts, end_ts):
+            # Insert one averaged point per disk/bucket, and replace duplicates by deleting the bucket range first.
+            conn.execute(f"delete from {dst_table} where ts>=? and ts<?", (start_ts, end_ts))
+            conn.execute(
+                f"""
+                insert into {dst_table}
+                (ts,disk_key,name,kind,host_path,source,fs_type,total_gb,used_gb,free_gb,percent,read_mbps,write_mbps,read_iops,write_iops,io_util_percent)
+                select
+                    (ts / ?) * ? as bucket_ts,
+                    disk_key,
+                    max(name),
+                    max(kind),
+                    max(host_path),
+                    max(source),
+                    max(fs_type),
+                    round(avg(total_gb), 1),
+                    round(avg(used_gb), 1),
+                    round(avg(free_gb), 1),
+                    round(avg(percent), 1),
+                    round(avg(coalesce(read_mbps, 0)), 3),
+                    round(avg(coalesce(write_mbps, 0)), 3),
+                    round(avg(coalesce(read_iops, 0)), 1),
+                    round(avg(coalesce(write_iops, 0)), 1),
+                    round(avg(coalesce(io_util_percent, 0)), 1)
+                from {src_table}
+                where ts>=? and ts<?
+                group by disk_key, bucket_ts
+                """,
+                (bucket_sec, bucket_sec, start_ts, end_ts)
+            )
+
+
+        def compact_history(force=False):
+            global last_compact_ts
+            ts = now_ts()
+            if not force and ts - last_compact_ts < COMPACT_INTERVAL_SEC:
+                return
+
+            last_compact_ts = ts
+
+            with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+
+                raw_to = (ts - RAW_KEEP_SEC)//10*10
+                raw_from = conn.execute("select min(ts) from samples").fetchone()[0] or raw_to
+                if raw_from < raw_to:
+                    aggregate_into(conn, "samples", "samples_10s", 10, raw_from, raw_to)
+
+                ten_to = (ts - TIER10_KEEP_SEC)//60*60
+                ten_from = conn.execute("select min(ts) from samples_10s").fetchone()[0] or ten_to
+                if ten_from < ten_to:
+                    aggregate_into(conn, "samples_10s", "samples_60s", 60, ten_from, ten_to)
+
+                conn.execute("delete from samples where ts < ?", (raw_to,))
+                conn.execute("delete from samples_10s where ts < ?", (ten_to,))
+                conn.execute("delete from samples_60s where ts < ?", (ts - TIER60_KEEP_SEC,))
+
+                conn.commit()
+                conn.close()
+
+
+        def add_state_to_cards(cards):
+            with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                rows = conn.execute(
+                    "select disk_key,first_seen,last_seen,last_changed from disk_state"
+                ).fetchall()
+                conn.close()
+
+            by_key = {row[0]: {"first_seen": row[1], "last_seen": row[2], "last_changed": row[3]} for row in rows}
+
+            for card in cards:
+                state = by_key.get(card.get("key"))
+                if state:
+                    card.update(state)
+
+            return cards
+
+
+        def db_stats():
+            global stats_cache
+            if stats_cache and time.monotonic()-stats_cache[0]<30:
+                return stats_cache[1]
+            result=measure_database()
+            stats_cache=(time.monotonic(),result)
+            return result
+
+        stats_cache=None
+        def measure_database():
+            size_bytes = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
+
+            with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                counts = {}
+                total_rows = 0
+                for table_name in ("samples", "samples_10s", "samples_60s"):
+                    try:
+                        cnt = conn.execute(f"select count(*) from {table_name}").fetchone()[0]
+                    except Exception:
+                        cnt = 0
+                    counts[table_name] = cnt
+                    total_rows += cnt
+
+                counts["temperatures"]=conn.execute("select count(*) from temperatures").fetchone()[0]
+                total_rows+=counts["temperatures"]
+                per_disk_rows = {}
+                for table_name in ("samples", "samples_10s", "samples_60s"):
+                    try:
+                        rows = conn.execute(f"select disk_key,count(*) from {table_name} group by disk_key").fetchall()
+                        for key, cnt in rows:
+                            per_disk_rows[key] = per_disk_rows.get(key, 0) + cnt
+                    except Exception:
+                        pass
+
+                conn.close()
+
+            per_disk_mb = {}
+            for key, cnt in per_disk_rows.items():
+                est = (size_bytes * cnt / total_rows) if total_rows else 0
+                per_disk_mb[key] = mib(est)
+
+            return {
+                "db_size_bytes": size_bytes,
+                "db_size_mb": mib(size_bytes),
+                "total_rows": total_rows,
+                "counts": counts,
+                "per_disk_rows": per_disk_rows,
+                "per_disk_est_mb": per_disk_mb,
+                "policy": {
+                    "raw_1s_hours": 24,
+                    "tier_10s_days": 7,
+                    "tier_60s_days": 30,
+                },
+            }
+
+
+        def make_payload():
+            cards, hidden = collect_disks("sampler")
+            save_sample(cards)
+            compact_history(False)
+            add_state_to_cards(cards)
+
+            stats = db_stats()
+            for card in cards:
+                key = card.get("key")
+                card["history_rows"] = stats.get("per_disk_rows", {}).get(key, 0)
+                card["history_est_mb"] = stats.get("per_disk_est_mb", {}).get(key, 0)
+
+            return {
+                "disks": cards,
+                "hidden_unmounted_external_folders": hidden,
+                "updated_at": now_ts(),
+                "app_version": APP_VERSION,
+                "sample_interval_sec": SAMPLE_INTERVAL_SEC,
+                "history_stats": stats,
+            }
+
+
+        def sampler_loop():
+            global latest_payload
+            while True:
+                try:
+                    payload = make_payload()
+                    with cache_lock:
+                        latest_payload = payload
+                except Exception:
+                    pass
+                time.sleep(SAMPLE_INTERVAL_SEC)
+
+
+
+        def smooth_io_points(points, window_sec=8):
+            if not points:
+                return points
+
+            result = []
+            window = []
+
+            for point in points:
+                ts = point.get("ts", 0)
+                window.append(point)
+                cutoff = ts - window_sec
+                while window and window[0].get("ts", 0) < cutoff:
+                    window.pop(0)
+
+                smoothed = dict(point)
+                if window:
+                    for metric, digits in (
+                        ("read_mbps", 3),
+                        ("write_mbps", 3),
+                        ("read_iops", 1),
+                        ("write_iops", 1),
+                        ("io_util_percent", 1),
+                    ):
+                        smoothed[metric] = round(
+                            sum(float(item.get(metric, 0) or 0) for item in window) / len(window),
+                            digits
+                        )
+
+                result.append(smoothed)
+
+            return result
+
+
+        def decimate(points, max_points=2200):
+            if len(points) <= max_points:
+                return points
+
+            bucket = max(1, len(points) // max_points)
+            result = []
+            for i in range(0, len(points), bucket):
+                chunk = points[i:i + bucket]
+                if not chunk:
+                    continue
+                result.append(chunk[-1])
+            return result
+
+
+        def query_history_rows(conn, table_name, disk, start_ts, end_ts):
+            params = [disk, start_ts, end_ts]
+            return conn.execute(
+                f"""
+                select ts, used_gb, free_gb, percent, read_mbps, write_mbps, io_util_percent
+                from {table_name}
+                where disk_key=? and ts>=? and ts<?
+                order by ts asc
+                """,
+                params
+            ).fetchall()
+
+
+        def history_data(query):
+            disk = query.get("disk", [""])[0]
+            metric = query.get("metric", ["used_gb"])[0]
+            range_sec_raw = query.get("range", ["86400"])[0]
+
+            allowed_metrics = {"used_gb", "free_gb", "percent", "read_mbps", "write_mbps", "io_util_percent"}
+            if metric not in allowed_metrics:
+                metric = "used_gb"
+
+            try:
+                range_sec = int(range_sec_raw)
+            except Exception:
+                range_sec = 86400
+
+            ts = now_ts()
+            start_ts = 0 if range_sec <= 0 else ts - range_sec
+
+            boundary_raw=(last_compact_ts - RAW_KEEP_SEC)//10*10
+            boundary_ten=(last_compact_ts - TIER10_KEEP_SEC)//60*60
+            raw_start = max(start_ts,boundary_raw)
+            ten_start = max(start_ts,boundary_ten)
+            ten_end = boundary_raw
+            sixty_start = max(start_ts, ts - TIER60_KEEP_SEC)
+            sixty_end = boundary_ten
+
+            rows = []
+            with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+
+                if sixty_start < sixty_end:
+                    rows.extend(query_history_rows(conn, "samples_60s", disk, sixty_start, sixty_end))
+
+                if ten_start < ten_end:
+                    rows.extend(query_history_rows(conn, "samples_10s", disk, ten_start, ten_end))
+
+                if raw_start < ts + 1:
+                    rows.extend(query_history_rows(conn, "samples", disk, raw_start, ts + 1))
+
+                meta = conn.execute(
+                    "select name,kind,host_path,source,fs_type from disk_state where disk_key=?",
+                    (disk,)
+                ).fetchone()
+                conn.close()
+
+            rows.sort(key=lambda x: x[0])
+
+            points = []
+            seen_ts = set()
+            for row in rows:
+                if row[0] in seen_ts:
+                    continue
+                seen_ts.add(row[0])
+                points.append({
+                    "ts": row[0],
+                    "used_gb": row[1] or 0,
+                    "free_gb": row[2] or 0,
+                    "percent": row[3] or 0,
+                    "read_mbps": row[4] or 0,
+                    "write_mbps": row[5] or 0,
+                    "io_util_percent": row[6] or 0,
+                })
+
+            points = smooth_io_points(points, IO_SMOOTH_WINDOW_SEC)
+            points = decimate(points)
+
+            return {
+                "disk": disk,
+                "metric": metric,
+                "meta": {
+                    "name": meta[0] if meta else disk,
+                    "kind": meta[1] if meta else "",
+                    "host_path": meta[2] if meta else "",
+                    "source": meta[3] if meta else "",
+                    "fs_type": meta[4] if meta else "",
+                },
+                "points": points,
+                "sample_interval_sec": SAMPLE_INTERVAL_SEC,
+                "policy": {
+                    "raw_1s_hours": 24,
+                    "tier_10s_days": 7,
+                    "tier_60s_days": 30,
+                },
+            }
+
+
+        def clear_history():
+            global stats_cache
+            with db_lock:
+                conn = sqlite3.connect(DB_PATH)
+                for table_name in ("samples", "samples_10s", "samples_60s", "disk_state", "temperatures"):
+                    conn.execute(f"delete from {table_name}")
+                conn.commit()
+                conn.execute("vacuum")
+                conn.close()
+
+            stats_cache=None
+            return {
+                "ok": True,
+                "history_stats": db_stats(),
+            }
+
+
+        def get_current_data():
+            with cache_lock:
+                cached = latest_payload
+
+            if cached and now_ts() - cached.get("updated_at", 0) <= 3:
+                return cached
+
+            return make_payload()
+
+
+
+        def get_live_io_data():
+            cards, _ = collect_disks("live")
+            disks = []
+
+            for card in cards:
+                disks.append({
+                    "key": card.get("key", ""),
+                    "name": card.get("name", ""),
+                    "io_device": card.get("io_device", ""),
+                    "io_available": card.get("io_available", False),
+                    "read_mbps": card.get("read_mbps", 0),
+                    "write_mbps": card.get("write_mbps", 0),
+                    "write_mode": card.get("write_mode", "none"),
+                    "block_read_mbps": card.get("block_read_mbps", 0),
+                    "block_write_mbps": card.get("block_write_mbps", 0),
+                    "file_write_mbps": card.get("file_write_mbps", 0),
+                    "file_write_mbps_raw": card.get("file_write_mbps_raw", 0),
+                    "file_delete_mbps": card.get("file_delete_mbps", 0),
+                    "read_iops": card.get("read_iops", 0),
+                    "write_iops": card.get("write_iops", 0),
+                    "io_util_percent": card.get("io_util_percent", 0),
+                    "interval_sec": card.get("interval_sec", 0),
+                    "fs_interval_sec": card.get("fs_interval_sec", 0),
+                    "smooth_window_sec": IO_SMOOTH_WINDOW_SEC,
+                })
+
+            return {
+                "disks": disks,
+                "updated_at": now_ts(),
+                "live_interval_ms": 1000,
+                "write_display": "filesystem-growth-preferred",
+            }
+
+
+        def allowed_scan_paths():
+            cards, _ = collect_disks("scan")
+            allowed = {}
+            for card in cards:
+                if card.get("mounted") and not card.get("error") and card.get("host_path"):
+                    allowed[card["host_path"]] = card
+            return allowed
+
+
+        def get_job(job_id):
+            with jobs_lock:
+                return top_jobs.get(job_id)
+
+
+        def put_job(job_id, updates):
+            with jobs_lock:
+                job = top_jobs.get(job_id)
+                if not job:
+                    return None
+                job.update(updates)
+                return dict(job)
+
+
+        def should_cancel(job_id):
+            with jobs_lock:
+                job = top_jobs.get(job_id)
+                return bool(job and job.get("cancel_requested"))
+
+
+        def dir_size(path, deadline, job_id, root_label):
+            total = 0
+            errors = 0
+            timed_out = False
+            scanned_files = 0
+
+            if deadline and time.time() > deadline:
+                return 0, 0, True, 0
+
+            try:
+                if os.path.isfile(path):
+                    return os.path.getsize(path), 0, False, 1
+            except Exception:
+                return 0, 1, False, 0
+
+            for root, dirs, files in os.walk(path, topdown=True):
+                if should_cancel(job_id):
+                    break
+
+                if deadline and time.time() > deadline:
+                    timed_out = True
+                    break
+
+                if root.startswith("/hostroot/proc") or root.startswith("/hostroot/sys") or root.startswith("/hostroot/dev"):
+                    dirs[:] = []
+                    continue
+
+                put_job(job_id, {"current_path": root.replace(HOSTROOT, "", 1) or root_label})
+
+                for file_name in files:
+                    if should_cancel(job_id):
+                        break
+                    if deadline and time.time() > deadline:
+                        timed_out = True
+                        break
+
+                    fp = os.path.join(root, file_name)
+                    try:
+                        total += os.path.getsize(fp)
+                        scanned_files += 1
+                    except Exception:
+                        errors += 1
+
+                if timed_out or should_cancel(job_id):
+                    break
+
+            return total, errors, timed_out, scanned_files
+
+
+        def top_scan_worker(job_id, host_path, limit, timeout_sec):
+            allowed = allowed_scan_paths()
+            if host_path not in allowed:
+                put_job(job_id, {
+                    "status": "error",
+                    "error": "Path is not one of current mounted disks",
+                    "finished_at": now_ts(),
+                })
+                return
+
+            base = container_path(host_path)
+            deadline = time.time() + timeout_sec if timeout_sec and timeout_sec > 0 else None
+            items = []
+            total_errors = 0
+            timed_out = False
+            scanned_entries = 0
+            scanned_files = 0
+
+            put_job(job_id, {
+                "status": "running",
+                "host_path": host_path,
+                "name": allowed[host_path].get("name"),
+                "started_at": now_ts(),
+                "timeout_sec": timeout_sec,
+                "current_path": host_path,
+            })
+
+            try:
+                entries = list(os.scandir(base))
+            except Exception as err:
+                put_job(job_id, {
+                    "status": "error",
+                    "error": str(err),
+                    "finished_at": now_ts(),
+                })
+                return
+
+            for entry in entries:
+                if should_cancel(job_id):
+                    put_job(job_id, {
+                        "status": "cancelled",
+                        "finished_at": now_ts(),
+                    })
+                    return
+
+                if deadline and time.time() > deadline:
+                    timed_out = True
+                    break
+
+                try:
+                    scanned_entries += 1
+                    item_host_path = host_path.rstrip("/") + "/" + entry.name
+                    put_job(job_id, {
+                        "current_path": item_host_path,
+                        "scanned_entries": scanned_entries,
+                        "scanned_files": scanned_files,
+                    })
+
+                    if entry.is_dir(follow_symlinks=False):
+                        size, errors, item_timeout, file_count = dir_size(entry.path, deadline, job_id, item_host_path)
+                        item_type = "dir"
+                    else:
+                        size = entry.stat(follow_symlinks=False).st_size
+                        errors = 0
+                        item_timeout = False
+                        file_count = 1
+                        item_type = "file"
+
+                    scanned_files += file_count
+                    total_errors += errors
+                    if item_timeout:
+                        timed_out = True
+
+                    items.append({
+                        "name": entry.name,
+                        "type": item_type,
+                        "size_gb": gib(size),
+                        "size_bytes": size,
+                        "host_path": item_host_path,
+                    })
+
+                    items.sort(key=lambda x: x["size_bytes"], reverse=True)
+
+                    put_job(job_id, {
+                        "items": items[:limit],
+                        "errors": total_errors,
+                        "timed_out": timed_out,
+                        "scanned_entries": scanned_entries,
+                        "scanned_files": scanned_files,
+                    })
+
+                    if timed_out:
+                        break
+                except Exception:
+                    total_errors += 1
+
+            items.sort(key=lambda x: x["size_bytes"], reverse=True)
+            put_job(job_id, {
+                "status": "done",
+                "items": items[:limit],
+                "errors": total_errors,
+                "timed_out": timed_out,
+                "finished_at": now_ts(),
+                "scanned_entries": scanned_entries,
+                "scanned_files": scanned_files,
+            })
+
+
+        def start_top_job(query):
+            host_path = unquote(query.get("host_path", [""])[0])
+            limit_raw = query.get("limit", ["20"])[0]
+            timeout_raw = query.get("timeout", [str(DEFAULT_TOP_SCAN_TIMEOUT_SEC)])[0]
+
+            try:
+                limit = max(1, min(80, int(limit_raw)))
+            except Exception:
+                limit = 20
+
+            try:
+                timeout_sec = int(timeout_raw)
+            except Exception:
+                timeout_sec = DEFAULT_TOP_SCAN_TIMEOUT_SEC
+
+            if timeout_sec < 0:
+                timeout_sec = DEFAULT_TOP_SCAN_TIMEOUT_SEC
+
+            job_id = uuid.uuid4().hex
+
+            with jobs_lock:
+                cutoff = now_ts() - 3600
+                for old_id in list(top_jobs.keys()):
+                    if top_jobs[old_id].get("created_at", 0) < cutoff:
+                        top_jobs.pop(old_id, None)
+
+                top_jobs[job_id] = {
+                    "job_id": job_id,
+                    "status": "queued",
+                    "created_at": now_ts(),
+                    "host_path": host_path,
+                    "items": [],
+                    "errors": 0,
+                    "timed_out": False,
+                    "scanned_entries": 0,
+                    "scanned_files": 0,
+                    "timeout_sec": timeout_sec,
+                    "cancel_requested": False,
+                    "current_path": host_path,
+                }
+
+            threading.Thread(target=top_scan_worker, args=(job_id, host_path, limit, timeout_sec), daemon=True).start()
+
+            return {"job_id": job_id, "status": "queued"}
+
+
+        def top_status(query):
+            job_id = query.get("job_id", [""])[0]
+            job = get_job(job_id)
+            if not job:
+                return {"error": "Unknown job_id"}
+            return job
+
+
+        def cancel_top_job(query):
+            job_id = query.get("job_id", [""])[0]
+            job = put_job(job_id, {"cancel_requested": True})
+            if not job:
+                return {"error": "Unknown job_id"}
+            return {"job_id": job_id, "cancel_requested": True}
+
+
+        from pathlib import Path
+        import secrets, hmac
+        from contextlib import closing
+
+        STATE=Path(DATA_DIR)/'smart'
+        INTERVALS=(30,60,120,300,600,1800,3600)
+        TOKEN=Path(DATA_DIR)/'hermes.token'
+
+        def setup_smart():
+            STATE.mkdir(parents=True,exist_ok=True)
+            if not TOKEN.exists():
+                with os.fdopen(os.open(TOKEN,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f:
+                    f.write(secrets.token_hex(32)+'\n')
+            with closing(sqlite3.connect(DB_PATH)) as c,c:
+                c.execute('create table if not exists temperatures (id text, ts integer, c real, interval_sec integer, primary key(id,ts)) without rowid')
+                c.execute('create index if not exists temperatures_ts on temperatures(ts)')
+
+        def interval():
+            try:
+                v=int((STATE/'interval').read_text())
+                if v in INTERVALS:
+                    return v
+            except (ValueError,OSError):
+                pass
+            return 60
+
+        def snapshot():
+            delay=interval()
+            try:
+                snap=json.loads((STATE/'snapshot.json').read_text())
+            except (ValueError,OSError):
+                snap=dict(checked_at=None,drives=[])
+            snap['interval_sec']=delay
+            snap['stale']=not snap['checked_at'] or now_ts()-snap['checked_at']>2*delay+30
+            if snap['stale']:
+                for d in snap['drives']:
+                    d['state']='stale'
+                    for k in ('temperature_c','smart_passed','wear_percent','remaining_percent','power_on_hours','power_cycles','media_errors','reallocated','pending','uncorrectable','bytes_read','bytes_written','spare_percent','spare_threshold','critical_warning'):
+                        d[k]=None
+            return snap
+
+        def ingest(snap):
+            if snap['stale']:
+                return
+            with db_lock,closing(sqlite3.connect(DB_PATH)) as c,c:
+                c.executemany('insert or ignore into temperatures values(?,?,?,?)',
+                    [(x['id'],x['checked_at'],x['temperature_c'],snap['interval_sec']) for x in snap['drives']
+                     if x['state']=='ok' and x['temperature_c'] is not None])
+                c.execute('delete from temperatures where ts<?',(now_ts()-TIER60_KEEP_SEC,))
+
+        def recorder():
+            last=None
+            while True:
+                try:
+                    stamp=(STATE/'snapshot.json').stat().st_mtime_ns
+                    if stamp!=last:
+                        ingest(snapshot())
+                        last=stamp
+                except FileNotFoundError:
+                    pass
+                except Exception as e:
+                    print('Temperature recorder',type(e).__name__,flush=True)
+                time.sleep(3)
+
+        def temperatures(key,span):
+            if not re.fullmatch('[0-9a-f]{32}',key) or span not in ('3600','21600','86400','604800','2592000'):
+                return None
+            with closing(sqlite3.connect(DB_PATH)) as c:
+                rows=c.execute('select ts,c,interval_sec from temperatures where id=? and ts>=? order by ts',(key,now_ts()-int(span))).fetchall()
+            return dict(id=key,range_sec=int(span),points=[dict(ts=t,temperature_c=v,interval_sec=i) for t,v,i in rows])
+
+        def report():
+            s=snapshot()
+            with cache_lock:
+                payload=latest_payload or {}
+            volumes=[]
+            by_device={name:d['id'] for d in s['drives'] if d['state'] not in ('duplicate_id','stale')
+                       for name in [d['device'].split('/')[-1]]+d['partitions']}
+            for x in payload.get('disks',[]):
+                v={k:x.get(k) for k in ('name','kind','fs_type','mounted','total_gb','used_gb','free_gb','percent','io_available','last_changed','write_mode')}
+                v['drive_id']=by_device.get(str(x.get('source')).split('/')[-1]) if x.get('kind')!='network' else None
+                for k in ('read_mbps','write_mbps','read_iops','write_iops','block_read_mbps','block_write_mbps','io_util_percent','raw_read_mbps','raw_write_mbps','raw_io_util_percent','smooth_window_sec','interval_sec'):
+                    v[k]=x.get(k) if v['io_available'] else None
+                for k in ('file_write_mbps','file_write_mbps_raw','file_delete_mbps','fs_interval_sec'):
+                    v[k]=x.get(k) if x.get('fs_interval_sec') else None
+                if not v['io_available'] and v.get('write_mode')=='copy/files':
+                    v['write_mbps']=v['file_write_mbps']
+                volumes.append(v)
+            return dict(s,volumes=volumes,volumes_at=payload.get('updated_at'),version=APP_VERSION)
+
+        class Reader(BaseHTTPRequestHandler):
+            def answer(self,status,data):
+                body=json.dumps(data,ensure_ascii=False).encode()
+                self.send_response(status)
+                self.send_header('Content-Type','application/json; charset=utf-8')
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_GET(self):
+                try:
+                    token=TOKEN.read_text().strip()
+                except OSError:
+                    token=''
+                if len(token)!=64 or not hmac.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+token).encode()):
+                    return self.answer(401,{'error':'unauthorized'})
+                url=urlparse(self.path)
+                if url.path=='/v1/disks':
+                    return self.answer(200,report())
+                match=re.fullmatch('/v1/disks/([0-9a-f]{32})(/temperatures)?',url.path)
+                if match:
+                    key=match[1]
+                    if match[2]:
+                        data=temperatures(key,parse_qs(url.query).get('range',['86400'])[0])
+                        return self.answer(200,data) if data else self.answer(400,{'error':'invalid range'})
+                    s=report()
+                    for drive in s['drives']:
+                        if drive['id']==key:
+                            return self.answer(200,dict(drive=drive,stale=s['stale'],volumes_at=s['volumes_at'],volumes=[v for v in s['volumes'] if v['drive_id']==key]))
+                return self.answer(404,{'error':'not found'})
+            def reject(self):
+                self.answer(405,{'error':'read only'})
+            do_POST=do_PUT=do_DELETE=do_PATCH=do_OPTIONS=reject
+            def log_message(self,*args):
+                pass
+
+        HTML = """<!doctype html>
+        <html lang="ru">
+        <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>Disk Status</title>
+        <style>
+        *{box-sizing:border-box}
+        body{margin:0;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:radial-gradient(circle at top,#1e293b,#020617 70%);color:#e5e7eb}
+        button,select{font:inherit}
+        .wrap{max-width:1220px;margin:34px auto;padding:0 20px 48px}
+        h1{font-size:36px;margin:0 0 8px;letter-spacing:-.03em}
+        .sub{color:#94a3b8;margin-bottom:18px}
+        .toolbar{display:flex;gap:10px;flex-wrap:wrap;margin:0 0 18px;align-items:center}
+        .pill{border:1px solid #334155;background:#0f172a;color:#cbd5e1;border-radius:999px;padding:9px 13px;cursor:pointer}
+        .pill.active{background:#2563eb;color:white;border-color:#60a5fa}
+        .pill.danger{border-color:#7f1d1d;color:#fecaca}
+        .historyInfo{color:#94a3b8;font-size:13px}
+        .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(345px,1fr));gap:18px}
+        .card{background:rgba(15,23,42,.92);border:1px solid #243244;border-radius:22px;padding:22px;box-shadow:0 16px 40px rgba(0,0,0,.35)}
+        .top{display:flex;justify-content:space-between;gap:16px;align-items:baseline;margin-bottom:14px}
+        .name{font-size:22px;font-weight:800;word-break:break-word}
+        .badge{display:inline-block;margin-top:6px;color:#93c5fd;font-size:12px;font-weight:700;letter-spacing:.02em;text-transform:uppercase}
+        .source{color:#64748b;font-size:12px;margin-top:10px;overflow-wrap:anywhere;line-height:1.35}
+        .percent{font-size:34px;font-weight:900;white-space:nowrap}
+        .bar{height:20px;border-radius:999px;background:linear-gradient(90deg,#22c55e 0%,#84cc16 45%,#eab308 70%,#f97316 88%,#ef4444 100%);overflow:hidden;margin:16px 0;border:1px solid #334155;position:relative}
+        .mask{position:absolute;top:0;bottom:0;right:0;background:#1f2937;border-left:1px solid rgba(15,23,42,.25)}
+        .stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+        .stat{background:#020617;border:1px solid #1e293b;border-radius:14px;padding:12px}
+        .label{color:#94a3b8;font-size:13px;margin-bottom:5px}
+        .value{font-size:18px;font-weight:800}
+        .ioBox{margin-top:12px;background:#020617;border:1px solid #1e293b;border-radius:14px;padding:12px;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px}
+        .ioVal{font-weight:800;color:#bfdbfe;margin-top:3px}
+        .ioOff{color:#64748b}
+        .actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+        .btn{border:1px solid #334155;background:#020617;color:#dbeafe;border-radius:10px;padding:8px 10px;cursor:pointer}
+        .btn:hover{background:#111827}
+        .btn.danger{color:#fecaca;border-color:#7f1d1d}
+        .mini{font-size:12px;color:#64748b;margin-top:10px;line-height:1.4}
+        .error{color:#f87171;font-weight:800;word-break:break-word}
+        .footer{margin-top:18px;color:#64748b;font-size:13px;line-height:1.45}
+        details.hidden{margin-top:8px;color:#94a3b8}
+        details.hidden summary{cursor:pointer;color:#cbd5e1}
+        .overlay{position:fixed;inset:0;background:rgba(2,6,23,.82);display:none;align-items:center;justify-content:center;padding:18px;z-index:50}
+        .modal{width:min(1180px,96vw);max-height:92vh;overflow:auto;background:#0f172a;border:1px solid #334155;border-radius:22px;padding:18px;box-shadow:0 24px 80px rgba(0,0,0,.55)}
+        .modalHead{display:flex;gap:12px;align-items:center;justify-content:space-between;margin-bottom:12px}
+        .modalTitle{font-size:22px;font-weight:900}
+        .close{border:1px solid #475569;background:#020617;color:white;border-radius:10px;padding:8px 12px;cursor:pointer}
+        .chartControls,.scanControls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+        .chartBox{height:540px;background:#020617;border:1px solid #1e293b;border-radius:16px;padding:10px;position:relative}
+        canvas{width:100%;height:100%;display:block}
+        .table{width:100%;border-collapse:collapse;margin-top:12px}
+        .table th,.table td{border-bottom:1px solid #1e293b;padding:10px;text-align:left}
+        .table th{color:#93c5fd}
+        .spinnerWrap{display:flex;align-items:center;gap:12px;margin:14px 0;color:#cbd5e1}
+        .spinner{width:28px;height:28px;border-radius:50%;border:3px solid #1e293b;border-top-color:#60a5fa;animation:spin .8s linear infinite}
+        @keyframes spin{to{transform:rotate(360deg)}}
+        .progress{background:#020617;border:1px solid #1e293b;border-radius:14px;padding:12px;margin-top:10px}
+        .pathNow{color:#94a3b8;overflow-wrap:anywhere;font-size:12px;margin-top:6px}
+        .warnText{color:#fbbf24}
+        .legend{display:flex;gap:12px;align-items:center;color:#94a3b8;font-size:12px;margin:2px 0 10px}
+        .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
+        @media(max-width:800px){.grid{grid-template-columns:1fr}.stats,.ioBox{grid-template-columns:1fr}.top{flex-direction:column}.chartBox{height:420px}}
+        #health{margin-top:32px}
+        #health h2{margin:0 auto 0 0;letter-spacing:-.03em}
+        #physical .name{font-size:18px;line-height:1.35}
+        #physical .top{align-items:flex-start}
+        #physical .degree{white-space:nowrap;font-size:23px;font-weight:700}
+        #physical .card{display:flex;flex-direction:column;min-width:0}
+        #physical dl{font-size:14px;display:grid;grid-template-columns:1fr auto;gap:8px;color:#a6bad2}
+        #physical dd{text-align:right;margin:0;color:#e2e8f0;font-variant-numeric:tabular-nums}
+        #physical .btn{margin-top:auto}
+        #physical .notice{font-size:13px;color:#fbbf24;line-height:1.6;margin:0 0 12px}
+        #thermal{width:min(920px,96vw);background:#0f172a;color:#e2e8f0;border:1px solid #334155;padding:24px;border-radius:22px}
+        #thermal::backdrop{background:rgba(2,6,23,.78)}
+        #thermPlot{width:100%;height:min(46vh,360px);display:block;cursor:crosshair}
+        #reading{font-size:14px;color:#93c5fd;margin-top:12px;min-height:22px}
+        @media(max-width:410px){.grid{grid-template-columns:minmax(0,1fr)}.wrap{padding:0 12px}.card{padding:15px}}
+        </style>
+        </head>
+        <body>
+        <div class="wrap">
+          <h1>Disk Status</h1>
+          <div class="sub">Системный раздел, реальные внешние диски и сетевые mount-диски. История/I/O пишутся каждую секунду. Live запись считается по росту занятого места, поэтому ближе к скорости копирования в Umbrel/Windows; сглаживание 8 сек.</div>
+          <div class="toolbar" id="filters"></div>
+          <div id="app">Загрузка...</div>
+          <section id="health">
+            <div class="toolbar"><h2>SMART</h2><label>Опрос <select id="delay" class="pill" aria-label="Интервал SMART">
+              <option value="30">30 секунд</option><option value="60" selected>1 минута</option><option value="120">2 минуты</option><option value="300">5 минут</option><option value="600">10 минут</option><option value="1800">30 минут</option><option value="3600">1 час</option>
+            </select></label><span id="checkTime" class="historyInfo" role="status"></span></div>
+            <div id="physical" class="grid"></div>
+          </section>
+          <dialog id="thermal">
+            <div class="modalHead"><b id="tempTitle"></b><button class="close" onclick="this.closest('dialog').close()">Закрыть</button></div>
+            <div class="toolbar" id="periods"><button class="pill" value="3600">1 ч</button><button class="pill" value="21600">6 ч</button><button class="pill active" value="86400">24 ч</button><button class="pill" value="604800">7 дней</button><button class="pill" value="2592000">30 дней</button></div>
+            <canvas id="thermPlot"></canvas><div id="reading"></div>
+          </dialog>
+          <div class="footer" id="updated"></div>
+        </div>
+
+        <div class="overlay" id="historyOverlay">
+          <div class="modal">
+            <div class="modalHead">
+              <div>
+                <div class="modalTitle" id="historyTitle">История</div>
+                <div class="mini" id="historyHint">Колесо мыши — приблизить/отдалить. Зажать мышь и тянуть — двигать диапазон. Наведи мышкой на линию — увидишь точные значения.</div>
+              </div>
+              <button class="close" onclick="closeHistory()">Закрыть</button>
+            </div>
+            <div class="chartControls">
+              <select id="metricSelect" class="pill" onchange="loadHistory()">
+                <option value="used_gb">Занято GB</option>
+                <option value="free_gb">Свободно GB</option>
+                <option value="percent">Процент %</option>
+                <option value="read_mbps">Чтение MB/s</option>
+                <option value="write_mbps">Запись MB/s</option>
+                <option value="io_util_percent">I/O util %</option>
+              </select>
+              <button class="pill" onclick="setRange(300)">5м</button>
+              <button class="pill" onclick="setRange(3600)">1ч</button>
+              <button class="pill" onclick="setRange(21600)">6ч</button>
+              <button class="pill" onclick="setRange(86400)">24ч</button>
+              <button class="pill" onclick="setRange(604800)">7д</button>
+              <button class="pill" onclick="setRange(2592000)">30д</button>
+              <button class="pill" onclick="setRange(0)">Всё</button>
+              <button class="pill" onclick="resetChartView()">Сбросить</button>
+            </div>
+            <div class="legend" id="ioLegend" style="display:none">
+              <span><span class="dot" style="background:#60a5fa"></span> чтение MB/s</span>
+              <span><span class="dot" style="background:#f59e0b"></span> запись MB/s</span>
+            </div>
+            <div class="chartBox"><canvas id="historyCanvas"></canvas></div>
+          </div>
+        </div>
+
+        <div class="overlay" id="topOverlay">
+          <div class="modal">
+            <div class="modalHead">
+              <div>
+                <div class="modalTitle" id="topTitle">Топ папок</div>
+                <div class="mini">Сканирование read-only: данные не меняет, но может грузить диск/сеть. Для больших сетевых дисков лучше начать с 25–60 секунд.</div>
+              </div>
+              <button class="close" onclick="closeTop()">Закрыть</button>
+            </div>
+            <div class="scanControls">
+              <select id="topTimeout" class="pill">
+                <option value="25">Быстро — 25 сек</option>
+                <option value="60">Нормально — 60 сек</option>
+                <option value="300">Долго — 5 минут</option>
+                <option value="0">Полный скан — без таймаута</option>
+              </select>
+              <button class="pill active" onclick="startTopScan()">Сканировать</button>
+              <button class="pill danger" onclick="cancelTopScan()">Отменить</button>
+            </div>
+            <div id="topBody">Выбери режим и нажми “Сканировать”.</div>
+          </div>
+        </div>
+
+        <script>
+        let allDisks = [];
+        let activeFilter = "all";
+        let currentHistoryDisk = "";
+        let currentRange = 86400;
+        let historyPoints = [];
+        let viewStart = null;
+        let viewEnd = null;
+        let drag = null;
+        let hoverX = null;
+        let ioMode = false;
+        let currentTopPath = "";
+        let currentTopName = "";
+        let currentTopJob = "";
+        let topPollTimer = null;
+        let latestHistoryStats = null;
+
+        function t(v){return String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')}
+        function n(v){return Number(v)||0}
+        function fmtTs(ts){if(!ts)return "—";return new Date(ts*1000).toLocaleString()}
+        function kind(d){if(d.kind==="system")return"system / data";if(d.kind==="network")return d.fs_type?"network "+d.fs_type:"network";return"external mounted"}
+        function sourceHtml(d){let p=[];if(d.source)p.push("source: "+t(d.source));if(d.host_path)p.push("path: "+t(d.host_path));return '<div class="source">'+p.join(" · ")+'</div>'}
+        function copyText(x){navigator.clipboard.writeText(x).catch(function(){})}
+        function metricLabel(metric){if(metric==="free_gb")return"Свободно GB";if(metric==="percent")return"Процент %";if(metric==="read_mbps")return"Чтение MB/s";if(metric==="write_mbps")return"Запись MB/s";if(metric==="io_util_percent")return"I/O util %";return"Занято GB"}
+        function valOf(p,metric){return n(p[metric])}
+
+        function renderFilters(){
+          const items=[["all","Все"],["system","System"],["external","External"],["network","Network"]];
+          let html="";
+          items.forEach(function(i){
+            html+='<button class="pill '+(activeFilter===i[0]?"active":"")+'" data-filter="'+i[0]+'">'+i[1]+'</button>';
+          });
+          const totalMb = latestHistoryStats ? t(latestHistoryStats.db_size_mb) : "0";
+          const rows = latestHistoryStats ? t(latestHistoryStats.total_rows) : "0";
+          html+='<button class="pill danger" id="clearHistoryBtn" title="История всех дисков занимает примерно '+totalMb+' MB, записей: '+rows+'">Очистить историю</button>';
+          html+='<span class="historyInfo" title="raw 1s: 24ч; compact 10s: 7д; compact 60s: 30д">История: '+totalMb+' MB · '+rows+' записей</span>';
+          document.getElementById("filters").innerHTML=html;
+          document.querySelectorAll("[data-filter]").forEach(function(btn){
+            btn.addEventListener("click",function(){activeFilter=btn.dataset.filter;render()});
+          });
+          const clearBtn=document.getElementById("clearHistoryBtn");
+          if(clearBtn)clearBtn.addEventListener("click",clearHistory);
+        }
+
+        async function clearHistory(){
+          const totalMb = latestHistoryStats ? latestHistoryStats.db_size_mb : 0;
+          const rows = latestHistoryStats ? latestHistoryStats.total_rows : 0;
+          const ok = confirm("Стереть историю дисков, включая температуры?\\n\\nБудет удалено примерно: "+totalMb+" MB\\nЗаписей: "+rows+"\\n\\nТекущие карточки дисков останутся, но графики начнутся заново.");
+          if(!ok)return;
+          const r=await fetch("api/history/clear",{method:"POST",headers:{"X-Disk-Status":"ui"}});
+          const d=await r.json();
+          if(d.ok){
+            alert("История очищена.");
+            load();
+          }else{
+            alert("Не получилось очистить историю.");
+          }
+        }
+
+        function ioHtml(d){
+          const key=t(d.key);
+          if(!d.io_available){
+            const reason = d.kind==="network" ? "для сетевых mount сейчас недоступно" : "нет block device";
+            return '<div class="ioBox ioOff" data-io-key="'+key+'" title="Live I/O обновляется отдельно от карточек">'+
+              '<div><div class="label">I/O</div><div class="ioVal readVal">—</div></div>'+
+              '<div><div class="label">Статус</div><div class="ioVal writeVal">'+reason+'</div></div>'+
+              '<div><div class="label">Device</div><div class="ioVal utilVal">'+(d.io_device||"—")+'</div></div>'+
+            '</div>';
+          }
+          return '<div class="ioBox" data-io-key="'+key+'" title="Запись: при копировании показывается рост занятого места, ближе к Umbrel/Windows; fallback — block I/O. Сглаживание ~8 сек">'+
+            '<div><div class="label">Чтение</div><div class="ioVal readVal">'+t(d.read_mbps)+' MB/s</div></div>'+
+            '<div><div class="label">Запись</div><div class="ioVal writeVal">'+t(d.write_mbps)+' MB/s</div></div>'+
+            '<div><div class="label">I/O util</div><div class="ioVal utilVal">'+t(d.io_util_percent)+'%</div></div>'+
+          '</div>';
+        }
+
+        function card(d){
+          if(d.error){
+            return '<div class="card"><div class="name">'+t(d.name)+'</div><div class="badge">'+kind(d)+'</div><p class="error">'+t(d.error)+'</p>'+sourceHtml(d)+'</div>';
+          }
+          const pct=Math.max(0,Math.min(100,Number(d.percent)||0));
+          const histTitle='История этого диска: примерно '+t(d.history_est_mb||0)+' MB, записей: '+t(d.history_rows||0);
+          return '<div class="card" data-key="'+t(d.key)+'">'+
+            '<div class="top"><div><div class="name">'+t(d.name)+'</div><div class="badge">'+kind(d)+'</div></div><div class="percent">'+t(d.percent)+'%</div></div>'+
+            '<div class="bar"><div class="mask" style="left:'+pct+'%"></div></div>'+
+            '<div class="stats">'+
+              '<div class="stat"><div class="label">Занято</div><div class="value">'+t(d.used_gb)+' GB</div></div>'+
+              '<div class="stat"><div class="label">Свободно</div><div class="value">'+t(d.free_gb)+' GB</div></div>'+
+              '<div class="stat"><div class="label">Всего</div><div class="value">'+t(d.total_gb)+' GB</div></div>'+
+            '</div>'+
+            ioHtml(d)+
+            sourceHtml(d)+
+            '<div class="mini">Первый раз: '+fmtTs(d.first_seen)+'<br>Последний раз виден: '+fmtTs(d.last_seen)+'<br>Последнее изменение: '+fmtTs(d.last_changed)+'<br>История диска: '+t(d.history_est_mb||0)+' MB · '+t(d.history_rows||0)+' записей</div>'+
+            '<div class="actions">'+
+              '<button class="btn historyBtn" title="'+histTitle+'">История</button>'+
+              '<button class="btn ioBtn">Live I/O</button>'+
+              '<button class="btn topBtn">Топ папок</button>'+
+              '<button class="btn copyBtn">Copy path</button>'+
+            '</div>'+
+          '</div>';
+        }
+
+        function bindCardButtons(){
+          document.querySelectorAll(".card").forEach(function(el){
+            const key=el.dataset.key;
+            const d=allDisks.find(function(x){return x.key===key});
+            if(!d)return;
+            const hist=el.querySelector(".historyBtn");
+            const io=el.querySelector(".ioBtn");
+            const top=el.querySelector(".topBtn");
+            const copy=el.querySelector(".copyBtn");
+            if(hist)hist.addEventListener("click",function(){openHistory(d.key,d.name)});
+            if(io)io.addEventListener("click",function(){openIo(d.key,d.name)});
+            if(top)top.addEventListener("click",function(){openTop(encodeURIComponent(d.host_path),d.name)});
+            if(copy)copy.addEventListener("click",function(){copyText(d.host_path)});
+          });
+        }
+
+        function render(){
+          renderFilters();
+          let disks=allDisks.slice();
+          if(activeFilter!=="all")disks=disks.filter(function(d){return d.kind===activeFilter});
+          disks.sort(function(a,b){return (Number(b.percent)||0)-(Number(a.percent)||0)});
+          let html="";
+          disks.forEach(function(d){html+=card(d)});
+          document.getElementById("app").innerHTML='<div class="grid">'+html+'</div>';
+          bindCardButtons();
+        }
+
+        async function loadLiveIo(){
+          try{
+            const r=await fetch('api/live?ts='+Date.now(),{cache:'no-store'});
+            const d=await r.json();
+            const items=d.disks||[];
+            items.forEach(function(io){
+              let box=null;
+              document.querySelectorAll(".ioBox").forEach(function(el){
+                if(el.dataset.ioKey===io.key)box=el;
+              });
+              if(!box)return;
+
+              const read=box.querySelector(".readVal");
+              const write=box.querySelector(".writeVal");
+              const util=box.querySelector(".utilVal");
+
+              if(io.io_available){
+                box.classList.remove("ioOff");
+                if(read)read.textContent=t(io.read_mbps)+" MB/s";
+                if(write)write.textContent=t(io.write_mbps)+" MB/s";
+                if(util)util.textContent=t(io.io_util_percent)+"%";
+                box.title="Live I/O: "+new Date().toLocaleTimeString()+" · режим записи: "+t(io.write_mode)+" · files "+t(io.file_write_mbps)+" MB/s · block "+t(io.block_write_mbps)+" MB/s · сглаживание "+t(io.smooth_window_sec || 8)+" сек.";
+              }else{
+                box.classList.add("ioOff");
+              }
+
+              const cached=allDisks.find(function(x){return x.key===io.key});
+              if(cached){
+                cached.read_mbps=io.read_mbps;
+                cached.write_mbps=io.write_mbps;
+                cached.write_mode=io.write_mode;
+                cached.block_write_mbps=io.block_write_mbps;
+                cached.file_write_mbps=io.file_write_mbps;
+                cached.read_iops=io.read_iops;
+                cached.write_iops=io.write_iops;
+                cached.io_util_percent=io.io_util_percent;
+              }
+            });
+          }catch(e){}
+        }
+
+        async function load(){
+          try{
+            const r=await fetch('api/disks?ts='+Date.now(),{cache:'no-store'});
+            const d=await r.json();
+            allDisks=d.disks||[];
+            latestHistoryStats=d.history_stats||null;
+            render();
+            let f='Последнее обновление: '+new Date().toLocaleString()+' · версия '+t(d.app_version)+' · история/I/O каждую '+t(d.sample_interval_sec)+' сек. · live запись ближе к Umbrel/Windows · сглаживание 8 сек. · policy: 1s/24h, 10s/7d, 60s/30d';
+            if(d.history_stats){
+              f+=' · база истории: '+t(d.history_stats.db_size_mb)+' MB · записей: '+t(d.history_stats.total_rows);
+            }
+            if(d.hidden_unmounted_external_folders&&d.hidden_unmounted_external_folders.length){
+              f+='<details class="hidden"><summary>Скрытые обычные папки без mount ('+d.hidden_unmounted_external_folders.length+')</summary>';
+              d.hidden_unmounted_external_folders.forEach(function(x){f+='<div>'+t(x.name)+' — '+t(x.host_path)+'</div>'});
+              f+='</details>';
+            }
+            document.getElementById("updated").innerHTML=f;
+          }catch(e){
+            document.getElementById("app").innerHTML='<div class="card"><p class="error">'+String(e)+'</p></div>';
+          }
+        }
+
+        function openHistory(key,name){
+          ioMode=false;
+          currentHistoryDisk=key;
+          currentRange=86400;
+          document.getElementById("historyTitle").textContent="История: "+name;
+          document.getElementById("historyOverlay").style.display="flex";
+          document.getElementById("metricSelect").style.display="";
+          document.getElementById("ioLegend").style.display="none";
+          viewStart=null;viewEnd=null;hoverX=null;
+          loadHistory();
+        }
+        function openIo(key,name){
+          ioMode=true;
+          currentHistoryDisk=key;
+          currentRange=300;
+          document.getElementById("historyTitle").textContent="Live I/O: "+name;
+          document.getElementById("historyOverlay").style.display="flex";
+          document.getElementById("metricSelect").style.display="none";
+          document.getElementById("ioLegend").style.display="flex";
+          viewStart=null;viewEnd=null;hoverX=null;
+          loadHistory();
+        }
+        function closeHistory(){document.getElementById("historyOverlay").style.display="none"}
+        function setRange(sec){currentRange=sec;viewStart=null;viewEnd=null;loadHistory()}
+        function resetChartView(){viewStart=null;viewEnd=null;hoverX=null;drawChart()}
+
+        async function loadHistory(){
+          if(!currentHistoryDisk)return;
+          const metric=ioMode ? "read_mbps" : document.getElementById("metricSelect").value;
+          const r=await fetch('api/history?disk='+encodeURIComponent(currentHistoryDisk)+'&metric='+metric+'&range='+currentRange+'&ts='+Date.now(),{cache:'no-store'});
+          const d=await r.json();
+          historyPoints=d.points||[];
+          if(historyPoints.length){
+            if(viewStart===null)viewStart=historyPoints[0].ts*1000;
+            if(viewEnd===null)viewEnd=historyPoints[historyPoints.length-1].ts*1000;
+          }
+          drawChart();
+        }
+
+        function drawLine(ctx,pts,metric,x,y,color){
+          ctx.beginPath();ctx.strokeStyle=color;ctx.lineWidth=2;
+          pts.forEach(function(p,i){let xx=x(p.ts*1000),yy=y(valOf(p,metric));if(i===0)ctx.moveTo(xx,yy);else ctx.lineTo(xx,yy)});
+          ctx.stroke();
+        }
+
+        function drawChart(){
+          const canvas=document.getElementById("historyCanvas");
+          const box=canvas.getBoundingClientRect();
+          canvas.width=Math.max(600,Math.floor(box.width*devicePixelRatio));
+          canvas.height=Math.max(360,Math.floor(box.height*devicePixelRatio));
+          const ctx=canvas.getContext("2d");
+          ctx.scale(devicePixelRatio,devicePixelRatio);
+          const w=canvas.width/devicePixelRatio,h=canvas.height/devicePixelRatio;
+          ctx.clearRect(0,0,w,h);
+          ctx.fillStyle="#020617";ctx.fillRect(0,0,w,h);
+          const padL=70,padR=18,padT=26,padB=50;
+          const pts=historyPoints.filter(function(p){const ms=p.ts*1000;return viewStart===null||ms>=viewStart&&ms<=viewEnd});
+          ctx.strokeStyle="#1e293b";ctx.lineWidth=1;
+          for(let i=0;i<6;i++){let yy=padT+(h-padT-padB)*i/5;ctx.beginPath();ctx.moveTo(padL,yy);ctx.lineTo(w-padR,yy);ctx.stroke()}
+          if(!pts.length){ctx.fillStyle="#94a3b8";ctx.fillText("Пока нет данных. Подожди несколько секунд.",padL,padT+30);return}
+
+          const metrics = ioMode ? ["read_mbps","write_mbps"] : [document.getElementById("metricSelect").value];
+          let values=[];
+          pts.forEach(function(p){metrics.forEach(function(m){values.push(valOf(p,m))})});
+          let min=Math.min(...values),max=Math.max(...values);
+          if(min===max){min-=1;max+=1}
+          if(ioMode){min=0}
+
+          const x0=viewStart||pts[0].ts*1000,x1=viewEnd||pts[pts.length-1].ts*1000;
+          function x(ms){return padL+(ms-x0)/(x1-x0)*(w-padL-padR)}
+          function y(v){return h-padB-(v-min)/(max-min)*(h-padT-padB)}
+          ctx.fillStyle="#94a3b8";ctx.font="12px system-ui";
+          for(let i=0;i<6;i++){let val=min+(max-min)*(5-i)/5;let yy=padT+(h-padT-padB)*i/5;ctx.fillText(val.toFixed(1),8,yy+4)}
+          if(ioMode){
+            drawLine(ctx,pts,"read_mbps",x,y,"#60a5fa");
+            drawLine(ctx,pts,"write_mbps",x,y,"#f59e0b");
+            ctx.fillStyle="#cbd5e1";ctx.fillText("MB/s",padL,padT-8);
+          }else{
+            const metric=document.getElementById("metricSelect").value;
+            drawLine(ctx,pts,metric,x,y,"#60a5fa");
+            ctx.fillStyle="#cbd5e1";ctx.fillText(metricLabel(metric),padL,padT-8);
+          }
+
+          if(hoverX!==null){
+            const hoverMs=x0+(hoverX-padL)/(w-padL-padR)*(x1-x0);
+            let nearest=pts[0],best=Math.abs(pts[0].ts*1000-hoverMs);
+            pts.forEach(function(p){let diff=Math.abs(p.ts*1000-hoverMs);if(diff<best){best=diff;nearest=p}});
+            const hx=x(nearest.ts*1000);
+            ctx.strokeStyle="#64748b";ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(hx,padT);ctx.lineTo(hx,h-padB);ctx.stroke();
+            const boxW=230,boxH=104;
+            let bx=hx+12;if(bx+boxW>w-padR)bx=hx-boxW-12;
+            let by=padT+12;
+            ctx.fillStyle="rgba(15,23,42,.96)";ctx.strokeStyle="#334155";ctx.lineWidth=1;
+            ctx.beginPath();ctx.roundRect(bx,by,boxW,boxH,10);ctx.fill();ctx.stroke();
+            ctx.fillStyle="#e5e7eb";ctx.font="12px system-ui";
+            ctx.fillText(new Date(nearest.ts*1000).toLocaleString(),bx+10,by+20);
+            ctx.fillStyle="#bfdbfe";ctx.fillText("Занято: "+n(nearest.used_gb).toFixed(1)+" GB",bx+10,by+40);
+            ctx.fillStyle="#bbf7d0";ctx.fillText("Свободно: "+n(nearest.free_gb).toFixed(1)+" GB",bx+10,by+58);
+            ctx.fillStyle="#fde68a";ctx.fillText("Процент: "+n(nearest.percent).toFixed(1)+"%",bx+10,by+76);
+            ctx.fillStyle="#93c5fd";ctx.fillText("R/W: "+n(nearest.read_mbps).toFixed(3)+" / "+n(nearest.write_mbps).toFixed(3)+" MB/s",bx+10,by+94);
+          }
+
+          ctx.fillStyle="#cbd5e1";
+          ctx.fillText(new Date(x0).toLocaleString(),padL,h-16);
+          ctx.textAlign="right";ctx.fillText(new Date(x1).toLocaleString(),w-padR,h-16);ctx.textAlign="left";
+        }
+
+        document.addEventListener("wheel",function(e){
+          if(document.getElementById("historyOverlay").style.display!=="flex")return;
+          if(e.target.id!=="historyCanvas")return;
+          e.preventDefault();
+          if(!historyPoints.length)return;
+          const rect=e.target.getBoundingClientRect();
+          const mx=(e.clientX-rect.left)/rect.width;
+          const start=viewStart,end=viewEnd,span=end-start;
+          const factor=e.deltaY<0?0.8:1.25;
+          const center=start+span*mx;
+          let ns=center-(center-start)*factor;
+          let ne=center+(end-center)*factor;
+          const allS=historyPoints[0].ts*1000,allE=historyPoints[historyPoints.length-1].ts*1000;
+          if(ns<allS)ns=allS;if(ne>allE)ne=allE;
+          if(ne-ns>1000){viewStart=ns;viewEnd=ne;drawChart()}
+        },{passive:false});
+        document.addEventListener("mousedown",function(e){
+          if(e.target.id==="historyCanvas")drag={x:e.clientX,start:viewStart,end:viewEnd};
+        });
+        document.addEventListener("mousemove",function(e){
+          if(document.getElementById("historyOverlay").style.display==="flex" && e.target.id==="historyCanvas"){
+            const rect=e.target.getBoundingClientRect();
+            hoverX=e.clientX-rect.left;
+          }
+          if(!drag||!historyPoints.length){drawChart();return}
+          const rect=document.getElementById("historyCanvas").getBoundingClientRect();
+          const dx=e.clientX-drag.x;
+          const span=drag.end-drag.start;
+          const shift=-dx/rect.width*span;
+          const allS=historyPoints[0].ts*1000,allE=historyPoints[historyPoints.length-1].ts*1000;
+          let ns=drag.start+shift,ne=drag.end+shift;
+          if(ns<allS){ne+=allS-ns;ns=allS}
+          if(ne>allE){ns-=ne-allE;ne=allE}
+          viewStart=ns;viewEnd=ne;drawChart();
+        });
+        document.addEventListener("mouseleave",function(e){
+          if(e.target && e.target.id==="historyCanvas"){hoverX=null;drawChart()}
+        });
+        document.addEventListener("mouseup",function(){drag=null});
+
+        function openTop(encodedPath,name){
+          currentTopPath=encodedPath;
+          currentTopName=name;
+          currentTopJob="";
+          document.getElementById("topTitle").textContent="Топ папок: "+name;
+          document.getElementById("topOverlay").style.display="flex";
+          document.getElementById("topBody").innerHTML='Выбери режим и нажми “Сканировать”.';
+        }
+        function closeTop(){
+          document.getElementById("topOverlay").style.display="none";
+          if(topPollTimer){clearInterval(topPollTimer);topPollTimer=null}
+        }
+        async function startTopScan(){
+          if(topPollTimer){clearInterval(topPollTimer);topPollTimer=null}
+          const timeout=document.getElementById("topTimeout").value;
+          document.getElementById("topBody").innerHTML='<div class="spinnerWrap"><div class="spinner"></div><div>Запускаю сканирование...</div></div>';
+          const r=await fetch('api/top/start?host_path='+currentTopPath+'&limit=20&timeout='+encodeURIComponent(timeout)+'&ts='+Date.now(),{cache:'no-store'});
+          const d=await r.json();
+          if(d.error){document.getElementById("topBody").innerHTML='<p class="error">'+t(d.error)+'</p>';return}
+          currentTopJob=d.job_id;
+          topPollTimer=setInterval(pollTop,1000);
+          pollTop();
+        }
+        async function cancelTopScan(){
+          if(!currentTopJob)return;
+          await fetch('api/top/cancel?job_id='+encodeURIComponent(currentTopJob)+'&ts='+Date.now(),{cache:'no-store'});
+        }
+        async function pollTop(){
+          if(!currentTopJob)return;
+          const r=await fetch('api/top/status?job_id='+encodeURIComponent(currentTopJob)+'&ts='+Date.now(),{cache:'no-store'});
+          const d=await r.json();
+          renderTopStatus(d);
+          if(d.status==="done"||d.status==="error"||d.status==="cancelled"){
+            if(topPollTimer){clearInterval(topPollTimer);topPollTimer=null}
+          }
+        }
+        function renderTopStatus(d){
+          if(d.error){document.getElementById("topBody").innerHTML='<p class="error">'+t(d.error)+'</p>';return}
+          let html="";
+          if(d.status==="running"||d.status==="queued"){
+            html+='<div class="spinnerWrap"><div class="spinner"></div><div><b>Сканирование идёт...</b><div class="pathNow">Сейчас: '+t(d.current_path)+'</div></div></div>';
+          }
+          if(d.status==="cancelled")html+='<p class="warnText">Сканирование отменено.</p>';
+          if(d.status==="done"&&d.timed_out){
+            html+='<p class="warnText">Сканирование упёрлось в лимит '+t(d.timeout_sec)+' сек. Можно выбрать режим дольше или “Полный скан — без таймаута” и запустить заново.</p>';
+          }
+          if(d.status==="done"&&!d.timed_out)html+='<p>Готово.</p>';
+          html+='<div class="progress">Просмотрено элементов: '+t(d.scanned_entries||0)+' · файлов: '+t(d.scanned_files||0)+' · ошибок доступа: '+t(d.errors||0)+'</div>';
+          const items=d.items||[];
+          html+='<table class="table"><tr><th>Папка/файл</th><th>Тип</th><th>Размер</th><th>Путь</th></tr>';
+          items.forEach(function(x){html+='<tr><td>'+t(x.name)+'</td><td>'+t(x.type)+'</td><td>'+t(x.size_gb)+' GB</td><td>'+t(x.host_path)+'</td></tr>'});
+          html+='</table>';
+          document.getElementById("topBody").innerHTML=html;
+        }
+
+        const elSmart=id=>document.getElementById(id);
+        const states={ok:'Опрос завершён',sleeping:'Спящий режим',unsupported:'SMART недоступен',access_denied:'Нет доступа к устройству',access_error:'Ошибка доступа',timeout:'Время ожидания истекло',device_missing:'Нет устройства',smartctl_missing:'Не найден smartctl',smartctl_error:'Ошибка запуска smartctl',power_check_unavailable:'Мост не сообщает режим сна',stale:'Данные устарели',duplicate_id:'Совпадают ID'};
+        const delayBox=elSmart('delay'),dlg=elSmart('thermal'),plot=elSmart('thermPlot');
+        let activeDrive='',spanSec=86400,series=[],revision='',requestId=0;
+        function smartCard(d){
+          const valid=d.state==='ok'||d.state==='duplicate_id';
+          const unit=(x,u='')=>x==null||!valid?'н/д':Number(x).toLocaleString('ru-RU')+u;
+          const gb=x=>unit(x==null?null:Math.round(x/1073741824),' GB');
+          const status=!valid||d.smart_passed==null?'Нет данных':d.smart_passed?'Пройден':'Отказ';
+          const color=!valid||d.smart_passed==null?'#94a3b8':!d.smart_passed?'#fb7185':d.warnings.length?'#fbbf24':'#34d399';
+          let rows=[['Наработка',unit(d.power_on_hours,' ч')],['Включения',unit(d.power_cycles)]];
+          if(d.kind==='HDD')rows.push(['Переназначенные',unit(d.reallocated)],['Нестабильные',unit(d.pending)],['Неисправимые',unit(d.uncorrectable)]);
+          else rows.push(['Износ',unit(d.wear_percent,' %')],['Остаток ресурса',unit(d.remaining_percent,' %')],['Ошибки носителя',unit(d.media_errors)]);
+          rows.push(['Прочитано',gb(d.bytes_read)],['Записано',gb(d.bytes_written)]);
+          let names=allDisks.filter(x=>x.kind!=='network'&&(x.source===d.device||d.partitions.includes(String(x.source).split('/').pop()))).map(x=>t(x.name));
+          return '<article class="card"><div class="top"><div><div class="name">'+t(d.model||'Модель неизвестна')+'</div><div class="badge">'+t(d.kind)+' · '+t(d.transport)+' · '+t(d.device)+'</div></div><div class="degree" style="color:'+color+'">'+unit(d.temperature_c,' °C')+'</div></div>'+
+          '<div style="color:'+color+'">SMART · '+status+'</div><div class="mini">'+(names.length?names.join(' / ')+'<br>':'')+t(states[d.state]||d.state)+' · '+fmtTs(d.checked_at)+'<br>'+t(d.mode||'Режим н/д')+' · ID '+t(d.id.slice(0,10))+'</div>'+
+          '<dl>'+rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('')+'</dl><div class="notice">'+d.warnings.map(t).join('<br>')+'</div>'+
+          '<button class="btn" data-temp="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>История температуры</button></article>';
+        }
+        async function loadSmart(){
+          try{
+            const r=await fetch('api/smart',{cache:'no-store'}),s=await r.json();
+            if(!delayBox.disabled&&document.activeElement!==delayBox)delayBox.value=s.interval_sec;
+            elSmart('checkTime').textContent=!s.checked_at?'Ожидание сборщика SMART':s.stale?'Нет свежих данных SMART':s.drives.length+' накопит. · '+fmtTs(s.checked_at)+' · н/д — нет данных';
+            const stamp=[s.checked_at,s.stale,allDisks.map(x=>x.key).join()].join('|');
+            if(stamp===revision)return;
+            revision=stamp;
+            elSmart('physical').innerHTML=s.drives.map(smartCard).join('');
+            elSmart('physical').querySelectorAll('[data-temp]').forEach((btn,i)=>btn.onclick=()=>{
+              activeDrive=btn.dataset.temp;elSmart('tempTitle').textContent='Температура · '+(s.drives[i].model||s.drives[i].device);
+              dlg.showModal();loadTemps();
+            });
+            if(dlg.open)loadTemps();
+          }catch(e){elSmart('checkTime').textContent='Ошибка связи со SMART'}
+        }
+        delayBox.onchange=async()=>{
+          delayBox.disabled=true;
+          try{
+            let r=await fetch('api/smart/interval',{method:'POST',headers:{'X-Disk-Status':'ui'},body:delayBox.value});
+            if(!r.ok)throw Error();
+          }catch(e){alert('Не удалось сохранить интервал SMART')}
+          finally{delayBox.disabled=false;loadSmart()}
+        };
+        elSmart('periods').onclick=e=>{if(e.target.value){spanSec=Number(e.target.value);loadTemps()}};
+        async function loadTemps(){
+          const rev=++requestId;
+          elSmart('periods').querySelectorAll('button').forEach(b=>b.classList.toggle('active',Number(b.value)===spanSec));
+          series=[];paintTemps();
+          try{
+            const r=await fetch('api/smart/temperatures?id='+activeDrive+'&range='+spanSec);
+            const v=await r.json();if(rev!==requestId)return;
+            series=v.points;paintTemps();
+          }catch(e){elSmart('reading').textContent='Не удалось загрузить историю'}
+        }
+        function paintTemps(px){
+          if(!dlg.open)return;
+          const w=plot.clientWidth,h=plot.clientHeight,dpr=devicePixelRatio,ctx=plot.getContext('2d');
+          plot.width=w*dpr;plot.height=h*dpr;ctx.scale(dpr,dpr);
+          const out=elSmart('reading');
+          if(!series.length){out.textContent='За этот период измерений нет';return}
+          const end=Math.max(Date.now()/1000,series[series.length-1].ts),start=end-spanSec;
+          let lo=Infinity,hi=-Infinity;
+          for(const p of series){lo=Math.min(lo,p.temperature_c);hi=Math.max(hi,p.temperature_c)}
+          const x=p=>45+(w-62)*(p.ts-start)/spanSec,y=v=>15+(h-53)*(hi+2-v)/(hi-lo+4);
+          ctx.font='12px system-ui';ctx.fillStyle='#94a3b8';ctx.strokeStyle='#263953';
+          for(let i=0;i<5;i++){
+            let v=lo-2+i*(hi-lo+4)/4;
+            ctx.fillText(v.toFixed(1)+'°',0,y(v)+4);ctx.beginPath();ctx.moveTo(45,y(v));ctx.lineTo(w-17,y(v));ctx.stroke();
+          }
+          for(let i=0;i<= (w<500?2:4);i++){
+            let a=i/(w<500?2:4),dt=new Date((start+a*spanSec)*1000);
+            ctx.textAlign=a===1?'right':a===0?'left':'center';
+            ctx.fillText(spanSec>86400?dt.toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit'}):dt.toTimeString().slice(0,5),45+(w-62)*a,h-10);
+          }
+          ctx.strokeStyle='#38bdf8';ctx.lineWidth=2;ctx.beginPath();
+          let prev=null,near=series[series.length-1];
+          for(const p of series){
+            if(!prev||p.ts-prev.ts>1.8*Math.max(p.interval_sec,prev.interval_sec)){ctx.moveTo(x(p)-1,y(p.temperature_c))}
+            ctx.lineTo(x(p),y(p.temperature_c));prev=p;
+            if(px!=null&&Math.abs(x(p)-px)<Math.abs(x(near)-px))near=p;
+          }
+          ctx.stroke();ctx.fillStyle='#67e8f9';ctx.beginPath();ctx.arc(x(near),y(near.temperature_c),4,0,Math.PI*2);ctx.fill();
+          out.textContent=fmtTs(near.ts)+' · '+near.temperature_c+' °C   /   Мин. '+lo+' °C · Макс. '+hi+' °C';
+        }
+        let frame;
+        plot.onpointermove=e=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>paintTemps(e.offsetX))};
+        plot.onpointerleave=()=>paintTemps();
+        window.addEventListener('resize',()=>paintTemps());
+        loadSmart();setInterval(loadSmart,10000);
+
+        load();
+        setTimeout(loadLiveIo,700);
+        setInterval(load,5000);
+        setInterval(loadLiveIo,1000);
+        setInterval(function(){if(document.getElementById("historyOverlay").style.display==="flex")loadHistory()},2000);
+        </script>
+        </body>
+        </html>"""
+
+
+        class Handler(BaseHTTPRequestHandler):
+            def send_json(self, payload):
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                if self.headers.get('X-Disk-Status')!='ui':
+                    return self.send_error(403)
+                if self.path=='/api/history/clear':
+                    return self.send_json(clear_history())
+                if self.path!='/api/smart/interval':
+                    return self.send_error(404)
+                if self.headers.get('Content-Length') not in ('2','3','4'):
+                    return self.send_error(400)
+                val=self.rfile.read(int(self.headers['Content-Length']))
+                if val not in [str(i).encode() for i in INTERVALS]:
+                    return self.send_error(400)
+                tmp=STATE/uuid.uuid4().hex
+                tmp.write_bytes(val)
+                tmp.replace(STATE/'interval')
+                self.send_json(dict(interval_sec=interval()))
+
+            def do_GET(self):
+                parsed = urlparse(self.path)
+                path = parsed.path.rstrip("/")
+                query = parse_qs(parsed.query)
+
+                if path == "":
+                    body = HTML.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if path == "/api/disks":
+                    self.send_json(get_current_data())
+                    return
+
+                if path == "/api/history":
+                    self.send_json(history_data(query))
+                    return
+
+                if path == "/api/live":
+                    self.send_json(get_live_io_data())
+                    return
+
+                if path == "/api/smart":
+                    return self.send_json(snapshot())
+                if path == "/api/smart/temperatures":
+                    data=temperatures(query.get("id",[""])[0],query.get("range",["86400"])[0])
+                    return self.send_json(data) if data else self.send_error(400)
+
+                if path == "/api/top/start":
+                    self.send_json(start_top_job(query))
+                    return
+
+                if path == "/api/top/status":
+                    self.send_json(top_status(query))
+                    return
+
+                if path == "/api/top/cancel":
+                    self.send_json(cancel_top_job(query))
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                return
+
+
+        init_db()
+        setup_smart()
+        threading.Thread(target=recorder,daemon=True).start()
+        threading.Thread(target=ThreadingHTTPServer(("0.0.0.0",18764),Reader).serve_forever,daemon=True).start()
+        compact_history(True)
+        threading.Thread(target=sampler_loop, daemon=True).start()
+        ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
+        PY
+        exec python /tmp/server.py
+
+  smart:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [SYS_RAWIO, SYS_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    volumes:
+      - /usr:/native:ro
+      - /dev:/devices:ro
+      - ${UMBREL_ROOT}/app-data/ilya-disk-status/data/smart:/state
+    device_cgroup_rules:
+      - "b 8:* rw"
+      - "b 259:* rw"
+      - "b 3:* rw"
+      - "b 22:* rw"
+      - "b 65:* rw"
+      - "b 66:* rw"
+      - "b 67:* rw"
+      - "b 68:* rw"
+      - "b 69:* rw"
+      - "b 70:* rw"
+      - "b 71:* rw"
+      - "b 128:* rw"
+      - "b 129:* rw"
+      - "b 130:* rw"
+      - "b 131:* rw"
+      - "b 132:* rw"
+      - "b 133:* rw"
+      - "b 134:* rw"
+      - "b 135:* rw"
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/worker.py <<'PY'
+        import os, re, time, json, hashlib, subprocess, platform, shutil
+        from pathlib import Path
+
+        ROOT = Path('/state')
+        BLOCK = Path('/sys/block')
+        DEV = Path('/devices')
+        modes = {}
+        known = {}
+        activity = {}
+
+        def read(path):
+            try:
+                return path.read_text(errors='replace').strip()
+            except OSError:
+                return ''
+
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+        def binary():
+            if shutil.which('smartctl'):
+                return [shutil.which('smartctl')]
+            arch = platform.machine()
+            lib = '/native/lib/' + arch + '-linux-gnu'
+            loader = lib + '/' + {'x86_64':'ld-linux-x86-64.so.2','aarch64':'ld-linux-aarch64.so.1'}.get(arch,'ld.so')
+            tool = '/native/sbin/smartctl'
+            if os.path.isfile(loader) and os.path.isfile(tool):
+                return [loader, '--library-path', lib + ':/native/lib', tool]
+            return []
+
+        def identity(doc, sysid, session):
+            serial = str(doc.get('serial_number') or '').strip()
+            w = doc.get('wwn') or {}
+            if serial and len(set(serial)) > 1 and serial.lower() not in ('unknown','none','n/a'):
+                return digest('sn:'+str(doc.get('model_name') or doc.get('product') or '')+'|'+serial), 'serial'
+            if w.get('id'):
+                return digest('wwn:'+json.dumps(w,sort_keys=True)), 'wwn'
+            if sysid and not re.fullmatch(r'(?:naa\.|eui\.)?0+',sysid):
+                return digest('sys:'+sysid), 'sysfs'
+            return digest('session:'+session), 'session'
+
+        def metrics(d, code, typ):
+            nv = d.get('nvme_smart_health_information_log') or {}
+            rows = (d.get('ata_smart_attributes') or {}).get('table') or []
+            ids = {x.get('id'):x for x in rows}
+            def raw(i):
+                return ids.get(i,{}).get('raw',{}).get('value')
+            def first(*values):
+                return next((v for v in values if type(v) in (float,int)),None)
+            def total(direction):
+                units = nv.get('data_units_'+direction)
+                if isinstance(units,int):
+                    return units * 512000
+                # ATA Device Statistics counts logical sectors, unlike vendor-specific 241/242.
+                label = 'Logical Sectors '+direction.title()
+                size = d.get('logical_block_size')
+                for page in d.get('ata_device_statistics',{}).get('pages',[]):
+                    for row in page.get('table',[]):
+                        if row.get('name') == label and isinstance(size,int) and isinstance(row.get('value'),int):
+                            return row['value'] * size
+                scsi = d.get('scsi_'+('write' if direction=='written' else 'read')+'_gb')
+                if isinstance(scsi,(int,float)):
+                    return int(scsi*1000000000)
+            temp = first(d.get('temperature',{}).get('current'),nv.get('temperature'))
+            if temp is not None and not -60 <= temp <= 150:
+                temp = None
+            wear = first(nv.get('percentage_used'),d.get('scsi_percentage_used_endurance_indicator'))
+            if typ=='SSD' and wear is None:
+                for x in rows:
+                    if x.get('name') in ('Percent_Lifetime_Remain','SSD_Life_Left','Remaining_Lifetime_Perc','Media_Wearout_Indicator'):
+                        left = x.get('value')
+                        if isinstance(left,int) and 0<=left<=100:
+                            wear = 100-left
+                            break
+                for page in d.get('ata_device_statistics',{}).get('pages',[]):
+                    for x in page.get('table',[]):
+                        if x.get('name')=='Percentage Used Endurance Indicator':
+                            wear = first(x.get('value'),wear)
+            passed = d.get('smart_status',{}).get('passed')
+            if code & 8:
+                passed = False
+            r = dict(temperature_c=temp,smart_passed=passed,
+                power_on_hours=first(d.get('power_on_time',{}).get('hours'),nv.get('power_on_hours'),raw(9) if ids.get(9,{}).get('name')=='Power_On_Hours' else None),
+                power_cycles=first(d.get('power_cycle_count'),nv.get('power_cycles'),raw(12) if ids.get(12,{}).get('name')=='Power_Cycle_Count' else None),
+                reallocated=raw(5) if typ!='SSD' else None,pending=raw(197) if typ!='SSD' else None,
+                uncorrectable=raw(198) if typ!='SSD' else None,wear_percent=wear,
+                remaining_percent=max(0,100-wear) if wear is not None else None,
+                bytes_read=total('read'),bytes_written=total('written'),
+                media_errors=nv.get('media_errors'),critical_warning=nv.get('critical_warning'),
+                spare_percent=nv.get('available_spare'),spare_threshold=nv.get('available_spare_threshold'))
+            alerts=[]
+            if passed is False:
+                alerts.append('SMART сообщает об отказе')
+            if code&16 or any(x.get('when_failed')=='now' for x in rows):
+                alerts.append('Достигнут порог атрибута SMART')
+            if code&32:
+                alerts.append('Ранее превышался порог SMART')
+            if code&4 and passed is None:
+                alerts.append('Часть команд SMART не выполнена')
+            for key,label in [('reallocated','Переназначенные сектора'),('pending','Нестабильные сектора'),('uncorrectable','Неисправимые сектора'),('media_errors','Ошибки носителя'),('critical_warning','Код предупреждения NVMe')]:
+                if r[key]:
+                    alerts.append(label+': '+str(r[key]))
+            if temp is not None and temp >= (55 if typ=='HDD' else 70):
+                alerts.append('Высокая температура')
+            if wear is not None and wear>=90:
+                alerts.append('Расчётный ресурс близок к исчерпанию')
+            if r['spare_percent'] is not None and r['spare_threshold'] is not None and r['spare_percent']<r['spare_threshold']:
+                alerts.append('Резерв NVMe ниже порога')
+            return dict(r,warnings=alerts)
+
+        def query(cmd, path, mode, protect):
+            args = cmd+['-j','-i','-A','-H','-d',mode]
+            if Path('/native/share/smartmontools/drivedb.h').is_file():
+                args += ['-B','/native/share/smartmontools/drivedb.h']
+            if protect:
+                args += ['-n','standby,99,98']
+            if mode.startswith('sat') or mode=='ata':
+                args += ['-l','devstat,1','-l','devstat,7']
+            proc = subprocess.run(args+[str(path)],capture_output=True,timeout=8)
+            try:
+                doc=json.loads(proc.stdout)
+            except ValueError:
+                doc={}
+            return proc.returncode,doc
+
+        def choose(p,vid,rotating,active):
+            if p.name.startswith('nvme'):
+                return ['nvme']
+            usb={'0bda':'sntrealtek','174c':'sntasmedia','152d':'sntjmicron'}.get(vid)
+            choices=['sat','sat,12']
+            if usb and (not rotating or active):
+                choices.insert(0,usb)
+            if not rotating:
+                choices.extend(['auto','scsi'])
+            return choices
+
+        def device(p,cmd):
+            name=p.name
+            path=DEV/name
+            real=p.resolve()
+            seq=read(p/'diskseq')
+            session=read(Path('/proc/sys/kernel/random/boot_id'))+str(real)+seq
+            vid=next((read(x/'idVendor') for x in real.parents if (x/'idVendor').exists()),'')
+            product=next((read(x/'idProduct') for x in real.parents if (x/'idVendor').exists()),'')
+            bridge_nvme=(vid,product) in {('0bda','9210'),('0bda','9211'),('174c','2362'),('174c','2364'),('152d','0583')}
+            model=read(p/'device/model') or None
+            sysid=read(p/'wwid') or read(p/'device/wwid') or read(p/'device/serial')
+            nv=name.startswith('nvme')
+            rotating=not nv and read(p/'queue/rotational')!='0'
+            typ='HDD' if rotating else 'SSD'
+            stat=read(p/'stat').split()
+            counter=stat[2:3]+stat[6:7]
+            active=bool(counter and session in activity and counter!=activity[session])
+            activity[session]=counter
+            doc,code,mode,state={},0,None,'unsupported'
+            if not cmd:
+                state='smartctl_missing'
+            elif not path.exists():
+                state='device_missing'
+            elif read(p/'device/power/runtime_status')=='suspended':
+                state='sleeping'
+            else:
+                choices=choose(p,vid,rotating,active or bridge_nvme)
+                cached=modes.get(session)
+                if cached:
+                    choices=[cached]+[m for m in choices if m!=cached]
+                for m in choices:
+                    try:
+                        status,data=query(cmd,path,m,rotating and m.startswith('sat'))
+                    except subprocess.TimeoutExpired:
+                        state='timeout'
+                        break
+                    except OSError:
+                        state='access_error'
+                        break
+                    msg=' '.join(str(x.get('string','')) for x in data.get('smartctl',{}).get('messages',[])).lower()
+                    if (status==99 and not data.get('smart_status')) or 'standby mode' in msg or 'sleep mode' in msg:
+                        state='sleeping'
+                        break
+                    if status==98 and not data.get('smart_status'):
+                        state='power_check_unavailable'
+                        continue
+                    if 'permission denied' in msg or 'operation not permitted' in msg:
+                        state='access_denied'
+                    if status in (126,127):
+                        state='smartctl_error'
+                        break
+                    if status < 0:
+                        state='smartctl_error'
+                        break
+                    if not any(k in data for k in ('smart_status','temperature','ata_smart_attributes','nvme_smart_health_information_log','power_on_time')):
+                        continue
+                    doc,code,mode,state=data,status,m,'ok'
+                    modes[session]=m
+                    break
+            if seq and read(p/'diskseq')!=seq:
+                raise ValueError('reconnected')
+            if bridge_nvme and mode is None:
+                typ='SSD'
+            if 'nvme_smart_health_information_log' in doc or doc.get('rotation_rate')==0:
+                typ='SSD'
+            elif doc.get('rotation_rate',0)>0:
+                typ='HDD'
+            ident,basis=identity(doc,sysid,session)
+            model=doc.get('model_name') or doc.get('product') or model
+            if doc:
+                known[session]=(ident,basis,model,typ)
+            elif seq and session in known:
+                ident,basis,model,typ=known[session]
+            info=metrics(doc,code,typ)
+            if basis=='session':
+                info['warnings'].append('Нет надёжного постоянного ID')
+            return dict(info,id=ident,id_source=basis,device='/dev/'+name,model=model,kind=typ,
+                transport='NVMe' if nv else 'USB' if vid else 'ATA/SCSI',mode=mode,state=state,
+                checked_at=int(time.time()),partitions=[x.name for x in p.glob(name+'*') if (x/'partition').exists()])
+
+        def cycle():
+            cmd=binary()
+            disks=[]
+            for p in sorted(BLOCK.iterdir()):
+                if not re.fullmatch('sd[a-z]+|nvme[0-9]+n[0-9]+|hd[a-z]+',p.name):
+                    continue
+                if read(p/'device/type') not in ('','0') or read(p/'size')=='0':
+                    continue
+                try:
+                    disks.append(device(p,cmd))
+                except Exception as e:
+                    print(p.name,type(e).__name__,flush=True)
+                    disks.append(dict(metrics({},0,'unknown'),id=digest('error:'+str(p.resolve())),id_source='session',
+                        device='/dev/'+p.name,model=read(p/'device/model') or None,kind='unknown',transport='unknown',
+                        mode=None,state='access_error',checked_at=int(time.time()),partitions=[]))
+            for d in disks:
+                if sum(x['id']==d['id'] for x in disks)>1:
+                    d['state']='duplicate_id'
+                    d['warnings'].append('Совпадают идентификаторы, история приостановлена')
+            tmp=ROOT/'snapshot.tmp'
+            tmp.write_text(json.dumps(dict(checked_at=int(time.time()),drives=disks)))
+            tmp.replace(ROOT/'snapshot.json')
+
+        def run():
+            while True:
+                start=time.monotonic()
+                try:
+                    cycle()
+                except Exception as e:
+                    print(type(e).__name__,flush=True)
+                while True:
+                    val=read(ROOT/'interval')
+                    delay=int(val) if val in ('30','60','120','300','600','1800','3600') else 60
+                    if time.monotonic()-start>=delay:
+                        break
+                    time.sleep(2)
+
+        if __name__=='__main__':
+            run()
+        PY
+        exec python /tmp/worker.py
