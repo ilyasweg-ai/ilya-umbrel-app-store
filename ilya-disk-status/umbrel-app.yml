@@ -1,10 +1,10 @@
 manifestVersion: 1
 id: ilya-disk-status
 name: Disk Status
-tagline: Disk usage, tiered history and live I/O dashboard
+tagline: Disk usage, live I/O, SMART and temperatures
 icon: https://raw.githubusercontent.com/ilyasweg-ai/ilya-umbrel-app-store/main/ilya-disk-status/icon.svg
 category: files
-version: "1.6.4"
+version: "1.7.0"
 port: 8080
 description: >-
   Simple page showing used and free space for Umbrel system/data storage, mounted external disks, network mounts, tiered disk usage history, live disk read/write I/O, and top folders.
@@ -16,7 +16,9 @@ repo: https://github.com/ilyasweg-ai/ilya-umbrel-app-store
 support: https://github.com/ilyasweg-ai/ilya-umbrel-app-store/issues
 gallery: []
 releaseNotes: >-
-  Added filesystem-growth write speed so live write rate tracks Umbrel/Windows copy progress more closely, while keeping block-device read and I/O util diagnostics.
+  SMART monitoring, temperature history and local read-only API for Hermes.
+  The isolated collector uses the host smartctl binary, block device access and SYS_ADMIN / SYS_RAWIO.
+  Existing data and live I/O settings are retained.
 dependencies: []
 path: ""
 defaultUsername: ""

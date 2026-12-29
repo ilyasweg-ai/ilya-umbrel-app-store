@@ -8,6 +8,8 @@ services:
     image: python:3.12-alpine
     restart: on-failure
     pid: host
+    ports:
+      - "127.0.0.1:18764:18764"
     volumes:
       - /:/hostroot:ro,rslave
       - ${UMBREL_ROOT}:/umbrel-root:ro
@@ -27,7 +29,7 @@ services:
         import time
         import uuid
 
-        APP_VERSION = "1.6.4"
+        APP_VERSION = "1.7.0"
         HOSTROOT = "/hostroot"
         SYSTEM_PATH = "/umbrel-root"
         HOST_UMBREL_ROOT = "${UMBREL_ROOT}".rstrip("/")
@@ -661,6 +663,7 @@ services:
                 for table_name in ("samples", "samples_10s", "samples_60s"):
                     conn.execute(f"create table if not exists {table_name} ({sample_columns_sql()})")
                     ensure_table_columns(conn, table_name)
+                    conn.execute(f"create index if not exists idx_{table_name}_time on {table_name}(ts)")
                     conn.execute(f"create index if not exists idx_{table_name}_key_ts on {table_name}(disk_key, ts)")
 
                 conn.execute("""
@@ -824,18 +827,18 @@ services:
             with db_lock:
                 conn = sqlite3.connect(DB_PATH)
 
-                raw_to = ts - RAW_KEEP_SEC
-                raw_from = max(0, raw_to - COMPACT_INTERVAL_SEC * 3)
-                if raw_to > 0:
+                raw_to = (ts - RAW_KEEP_SEC)//10*10
+                raw_from = conn.execute("select min(ts) from samples").fetchone()[0] or raw_to
+                if raw_from < raw_to:
                     aggregate_into(conn, "samples", "samples_10s", 10, raw_from, raw_to)
 
-                ten_to = ts - TIER10_KEEP_SEC
-                ten_from = max(0, ten_to - COMPACT_INTERVAL_SEC * 3)
-                if ten_to > 0:
+                ten_to = (ts - TIER10_KEEP_SEC)//60*60
+                ten_from = conn.execute("select min(ts) from samples_10s").fetchone()[0] or ten_to
+                if ten_from < ten_to:
                     aggregate_into(conn, "samples_10s", "samples_60s", 60, ten_from, ten_to)
 
-                conn.execute("delete from samples where ts < ?", (ts - RAW_KEEP_SEC,))
-                conn.execute("delete from samples_10s where ts < ?", (ts - TIER10_KEEP_SEC,))
+                conn.execute("delete from samples where ts < ?", (raw_to,))
+                conn.execute("delete from samples_10s where ts < ?", (ten_to,))
                 conn.execute("delete from samples_60s where ts < ?", (ts - TIER60_KEEP_SEC,))
 
                 conn.commit()
@@ -861,6 +864,15 @@ services:
 
 
         def db_stats():
+            global stats_cache
+            if stats_cache and time.monotonic()-stats_cache[0]<30:
+                return stats_cache[1]
+            result=measure_database()
+            stats_cache=(time.monotonic(),result)
+            return result
+
+        stats_cache=None
+        def measure_database():
             size_bytes = os.path.getsize(DB_PATH) if os.path.exists(DB_PATH) else 0
 
             with db_lock:
@@ -875,6 +887,8 @@ services:
                     counts[table_name] = cnt
                     total_rows += cnt
 
+                counts["temperatures"]=conn.execute("select count(*) from temperatures").fetchone()[0]
+                total_rows+=counts["temperatures"]
                 per_disk_rows = {}
                 for table_name in ("samples", "samples_10s", "samples_60s"):
                     try:
@@ -1018,11 +1032,13 @@ services:
             ts = now_ts()
             start_ts = 0 if range_sec <= 0 else ts - range_sec
 
-            raw_start = max(start_ts, ts - RAW_KEEP_SEC)
-            ten_start = max(start_ts, ts - TIER10_KEEP_SEC)
-            ten_end = min(ts - RAW_KEEP_SEC, ts)
+            boundary_raw=(last_compact_ts - RAW_KEEP_SEC)//10*10
+            boundary_ten=(last_compact_ts - TIER10_KEEP_SEC)//60*60
+            raw_start = max(start_ts,boundary_raw)
+            ten_start = max(start_ts,boundary_ten)
+            ten_end = boundary_raw
             sixty_start = max(start_ts, ts - TIER60_KEEP_SEC)
-            sixty_end = min(ts - TIER10_KEEP_SEC, ts)
+            sixty_end = boundary_ten
 
             rows = []
             with db_lock:
@@ -1085,14 +1101,16 @@ services:
 
 
         def clear_history():
+            global stats_cache
             with db_lock:
                 conn = sqlite3.connect(DB_PATH)
-                for table_name in ("samples", "samples_10s", "samples_60s", "disk_state"):
+                for table_name in ("samples", "samples_10s", "samples_60s", "disk_state", "temperatures"):
                     conn.execute(f"delete from {table_name}")
                 conn.commit()
                 conn.execute("vacuum")
                 conn.close()
 
+            stats_cache=None
             return {
                 "ok": True,
                 "history_stats": db_stats(),
@@ -1392,6 +1410,132 @@ services:
             return {"job_id": job_id, "cancel_requested": True}
 
 
+        from pathlib import Path
+        import secrets, hmac
+        from contextlib import closing
+
+        STATE=Path(DATA_DIR)/'smart'
+        INTERVALS=(30,60,120,300,600,1800,3600)
+        TOKEN=Path(DATA_DIR)/'hermes.token'
+
+        def setup_smart():
+            STATE.mkdir(parents=True,exist_ok=True)
+            if not TOKEN.exists():
+                with os.fdopen(os.open(TOKEN,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600),'w') as f:
+                    f.write(secrets.token_hex(32)+'\n')
+            with closing(sqlite3.connect(DB_PATH)) as c,c:
+                c.execute('create table if not exists temperatures (id text, ts integer, c real, interval_sec integer, primary key(id,ts)) without rowid')
+                c.execute('create index if not exists temperatures_ts on temperatures(ts)')
+
+        def interval():
+            try:
+                v=int((STATE/'interval').read_text())
+                if v in INTERVALS:
+                    return v
+            except (ValueError,OSError):
+                pass
+            return 60
+
+        def snapshot():
+            delay=interval()
+            try:
+                snap=json.loads((STATE/'snapshot.json').read_text())
+            except (ValueError,OSError):
+                snap=dict(checked_at=None,drives=[])
+            snap['interval_sec']=delay
+            snap['stale']=not snap['checked_at'] or now_ts()-snap['checked_at']>2*delay+30
+            if snap['stale']:
+                for d in snap['drives']:
+                    d['state']='stale'
+                    for k in ('temperature_c','smart_passed','wear_percent','remaining_percent','power_on_hours','power_cycles','media_errors','reallocated','pending','uncorrectable','bytes_read','bytes_written','spare_percent','spare_threshold','critical_warning'):
+                        d[k]=None
+            return snap
+
+        def ingest(snap):
+            if snap['stale']:
+                return
+            with db_lock,closing(sqlite3.connect(DB_PATH)) as c,c:
+                c.executemany('insert or ignore into temperatures values(?,?,?,?)',
+                    [(x['id'],x['checked_at'],x['temperature_c'],snap['interval_sec']) for x in snap['drives']
+                     if x['state']=='ok' and x['temperature_c'] is not None])
+                c.execute('delete from temperatures where ts<?',(now_ts()-TIER60_KEEP_SEC,))
+
+        def recorder():
+            last=None
+            while True:
+                try:
+                    stamp=(STATE/'snapshot.json').stat().st_mtime_ns
+                    if stamp!=last:
+                        ingest(snapshot())
+                        last=stamp
+                except FileNotFoundError:
+                    pass
+                except Exception as e:
+                    print('Temperature recorder',type(e).__name__,flush=True)
+                time.sleep(3)
+
+        def temperatures(key,span):
+            if not re.fullmatch('[0-9a-f]{32}',key) or span not in ('3600','21600','86400','604800','2592000'):
+                return None
+            with closing(sqlite3.connect(DB_PATH)) as c:
+                rows=c.execute('select ts,c,interval_sec from temperatures where id=? and ts>=? order by ts',(key,now_ts()-int(span))).fetchall()
+            return dict(id=key,range_sec=int(span),points=[dict(ts=t,temperature_c=v,interval_sec=i) for t,v,i in rows])
+
+        def report():
+            s=snapshot()
+            with cache_lock:
+                payload=latest_payload or {}
+            volumes=[]
+            by_device={name:d['id'] for d in s['drives'] if d['state'] not in ('duplicate_id','stale')
+                       for name in [d['device'].split('/')[-1]]+d['partitions']}
+            for x in payload.get('disks',[]):
+                v={k:x.get(k) for k in ('name','kind','fs_type','mounted','total_gb','used_gb','free_gb','percent','io_available','last_changed','write_mode')}
+                v['drive_id']=by_device.get(str(x.get('source')).split('/')[-1]) if x.get('kind')!='network' else None
+                for k in ('read_mbps','write_mbps','read_iops','write_iops','block_read_mbps','block_write_mbps','io_util_percent','raw_read_mbps','raw_write_mbps','raw_io_util_percent','smooth_window_sec','interval_sec'):
+                    v[k]=x.get(k) if v['io_available'] else None
+                for k in ('file_write_mbps','file_write_mbps_raw','file_delete_mbps','fs_interval_sec'):
+                    v[k]=x.get(k) if x.get('fs_interval_sec') else None
+                if not v['io_available'] and v.get('write_mode')=='copy/files':
+                    v['write_mbps']=v['file_write_mbps']
+                volumes.append(v)
+            return dict(s,volumes=volumes,volumes_at=payload.get('updated_at'),version=APP_VERSION)
+
+        class Reader(BaseHTTPRequestHandler):
+            def answer(self,status,data):
+                body=json.dumps(data,ensure_ascii=False).encode()
+                self.send_response(status)
+                self.send_header('Content-Type','application/json; charset=utf-8')
+                self.send_header('Cache-Control','no-store')
+                self.send_header('Content-Length',str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            def do_GET(self):
+                try:
+                    token=TOKEN.read_text().strip()
+                except OSError:
+                    token=''
+                if len(token)!=64 or not hmac.compare_digest(self.headers.get('Authorization','').encode(),('Bearer '+token).encode()):
+                    return self.answer(401,{'error':'unauthorized'})
+                url=urlparse(self.path)
+                if url.path=='/v1/disks':
+                    return self.answer(200,report())
+                match=re.fullmatch('/v1/disks/([0-9a-f]{32})(/temperatures)?',url.path)
+                if match:
+                    key=match[1]
+                    if match[2]:
+                        data=temperatures(key,parse_qs(url.query).get('range',['86400'])[0])
+                        return self.answer(200,data) if data else self.answer(400,{'error':'invalid range'})
+                    s=report()
+                    for drive in s['drives']:
+                        if drive['id']==key:
+                            return self.answer(200,dict(drive=drive,stale=s['stale'],volumes_at=s['volumes_at'],volumes=[v for v in s['volumes'] if v['drive_id']==key]))
+                return self.answer(404,{'error':'not found'})
+            def reject(self):
+                self.answer(405,{'error':'read only'})
+            do_POST=do_PUT=do_DELETE=do_PATCH=do_OPTIONS=reject
+            def log_message(self,*args):
+                pass
+
         HTML = """<!doctype html>
         <html lang="ru">
         <head>
@@ -1455,6 +1599,21 @@ services:
         .legend{display:flex;gap:12px;align-items:center;color:#94a3b8;font-size:12px;margin:2px 0 10px}
         .dot{width:10px;height:10px;border-radius:50%;display:inline-block}
         @media(max-width:800px){.grid{grid-template-columns:1fr}.stats,.ioBox{grid-template-columns:1fr}.top{flex-direction:column}.chartBox{height:420px}}
+        #health{margin-top:32px}
+        #health h2{margin:0 auto 0 0;letter-spacing:-.03em}
+        #physical .name{font-size:18px;line-height:1.35}
+        #physical .top{align-items:flex-start}
+        #physical .degree{white-space:nowrap;font-size:23px;font-weight:700}
+        #physical .card{display:flex;flex-direction:column;min-width:0}
+        #physical dl{font-size:14px;display:grid;grid-template-columns:1fr auto;gap:8px;color:#a6bad2}
+        #physical dd{text-align:right;margin:0;color:#e2e8f0;font-variant-numeric:tabular-nums}
+        #physical .btn{margin-top:auto}
+        #physical .notice{font-size:13px;color:#fbbf24;line-height:1.6;margin:0 0 12px}
+        #thermal{width:min(920px,96vw);background:#0f172a;color:#e2e8f0;border:1px solid #334155;padding:24px;border-radius:22px}
+        #thermal::backdrop{background:rgba(2,6,23,.78)}
+        #thermPlot{width:100%;height:min(46vh,360px);display:block;cursor:crosshair}
+        #reading{font-size:14px;color:#93c5fd;margin-top:12px;min-height:22px}
+        @media(max-width:410px){.grid{grid-template-columns:minmax(0,1fr)}.wrap{padding:0 12px}.card{padding:15px}}
         </style>
         </head>
         <body>
@@ -1463,6 +1622,17 @@ services:
           <div class="sub">Системный раздел, реальные внешние диски и сетевые mount-диски. История/I/O пишутся каждую секунду. Live запись считается по росту занятого места, поэтому ближе к скорости копирования в Umbrel/Windows; сглаживание 8 сек.</div>
           <div class="toolbar" id="filters"></div>
           <div id="app">Загрузка...</div>
+          <section id="health">
+            <div class="toolbar"><h2>SMART</h2><label>Опрос <select id="delay" class="pill" aria-label="Интервал SMART">
+              <option value="30">30 секунд</option><option value="60" selected>1 минута</option><option value="120">2 минуты</option><option value="300">5 минут</option><option value="600">10 минут</option><option value="1800">30 минут</option><option value="3600">1 час</option>
+            </select></label><span id="checkTime" class="historyInfo" role="status"></span></div>
+            <div id="physical" class="grid"></div>
+          </section>
+          <dialog id="thermal">
+            <div class="modalHead"><b id="tempTitle"></b><button class="close" onclick="this.closest('dialog').close()">Закрыть</button></div>
+            <div class="toolbar" id="periods"><button class="pill" value="3600">1 ч</button><button class="pill" value="21600">6 ч</button><button class="pill active" value="86400">24 ч</button><button class="pill" value="604800">7 дней</button><button class="pill" value="2592000">30 дней</button></div>
+            <canvas id="thermPlot"></canvas><div id="reading"></div>
+          </dialog>
           <div class="footer" id="updated"></div>
         </div>
 
@@ -1541,7 +1711,7 @@ services:
         let topPollTimer = null;
         let latestHistoryStats = null;
 
-        function t(v){return v===undefined||v===null?"":String(v)}
+        function t(v){return String(v??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;').replaceAll("'",'&#39;')}
         function n(v){return Number(v)||0}
         function fmtTs(ts){if(!ts)return "—";return new Date(ts*1000).toLocaleString()}
         function kind(d){if(d.kind==="system")return"system / data";if(d.kind==="network")return d.fs_type?"network "+d.fs_type:"network";return"external mounted"}
@@ -1571,9 +1741,9 @@ services:
         async function clearHistory(){
           const totalMb = latestHistoryStats ? latestHistoryStats.db_size_mb : 0;
           const rows = latestHistoryStats ? latestHistoryStats.total_rows : 0;
-          const ok = confirm("Точно стереть всю историю дисков?\\n\\nБудет удалено примерно: "+totalMb+" MB\\nЗаписей: "+rows+"\\n\\nТекущие карточки дисков останутся, но графики начнутся заново.");
+          const ok = confirm("Стереть историю дисков, включая температуры?\\n\\nБудет удалено примерно: "+totalMb+" MB\\nЗаписей: "+rows+"\\n\\nТекущие карточки дисков останутся, но графики начнутся заново.");
           if(!ok)return;
-          const r=await fetch("api/history/clear?ts="+Date.now(),{cache:"no-store"});
+          const r=await fetch("api/history/clear",{method:"POST",headers:{"X-Disk-Status":"ui"}});
           const d=await r.json();
           if(d.ok){
             alert("История очищена.");
@@ -1637,8 +1807,8 @@ services:
             const copy=el.querySelector(".copyBtn");
             if(hist)hist.addEventListener("click",function(){openHistory(d.key,d.name)});
             if(io)io.addEventListener("click",function(){openIo(d.key,d.name)});
-            if(top)top.addEventListener("click",function(){openTop(encodeURIComponent(t(d.host_path)),d.name)});
-            if(copy)copy.addEventListener("click",function(){copyText(t(d.host_path))});
+            if(top)top.addEventListener("click",function(){openTop(encodeURIComponent(d.host_path),d.name)});
+            if(copy)copy.addEventListener("click",function(){copyText(d.host_path)});
           });
         }
 
@@ -1918,6 +2088,97 @@ services:
           document.getElementById("topBody").innerHTML=html;
         }
 
+        const elSmart=id=>document.getElementById(id);
+        const states={ok:'Опрос завершён',sleeping:'Спящий режим',unsupported:'SMART недоступен',access_denied:'Нет доступа к устройству',access_error:'Ошибка доступа',timeout:'Время ожидания истекло',device_missing:'Нет устройства',smartctl_missing:'Не найден smartctl',smartctl_error:'Ошибка запуска smartctl',power_check_unavailable:'Мост не сообщает режим сна',stale:'Данные устарели',duplicate_id:'Совпадают ID'};
+        const delayBox=elSmart('delay'),dlg=elSmart('thermal'),plot=elSmart('thermPlot');
+        let activeDrive='',spanSec=86400,series=[],revision='',requestId=0;
+        function smartCard(d){
+          const valid=d.state==='ok'||d.state==='duplicate_id';
+          const unit=(x,u='')=>x==null||!valid?'н/д':Number(x).toLocaleString('ru-RU')+u;
+          const gb=x=>unit(x==null?null:Math.round(x/1073741824),' GB');
+          const status=!valid||d.smart_passed==null?'Нет данных':d.smart_passed?'Пройден':'Отказ';
+          const color=!valid||d.smart_passed==null?'#94a3b8':!d.smart_passed?'#fb7185':d.warnings.length?'#fbbf24':'#34d399';
+          let rows=[['Наработка',unit(d.power_on_hours,' ч')],['Включения',unit(d.power_cycles)]];
+          if(d.kind==='HDD')rows.push(['Переназначенные',unit(d.reallocated)],['Нестабильные',unit(d.pending)],['Неисправимые',unit(d.uncorrectable)]);
+          else rows.push(['Износ',unit(d.wear_percent,' %')],['Остаток ресурса',unit(d.remaining_percent,' %')],['Ошибки носителя',unit(d.media_errors)]);
+          rows.push(['Прочитано',gb(d.bytes_read)],['Записано',gb(d.bytes_written)]);
+          let names=allDisks.filter(x=>x.kind!=='network'&&(x.source===d.device||d.partitions.includes(String(x.source).split('/').pop()))).map(x=>t(x.name));
+          return '<article class="card"><div class="top"><div><div class="name">'+t(d.model||'Модель неизвестна')+'</div><div class="badge">'+t(d.kind)+' · '+t(d.transport)+' · '+t(d.device)+'</div></div><div class="degree" style="color:'+color+'">'+unit(d.temperature_c,' °C')+'</div></div>'+
+          '<div style="color:'+color+'">SMART · '+status+'</div><div class="mini">'+(names.length?names.join(' / ')+'<br>':'')+t(states[d.state]||d.state)+' · '+fmtTs(d.checked_at)+'<br>'+t(d.mode||'Режим н/д')+' · ID '+t(d.id.slice(0,10))+'</div>'+
+          '<dl>'+rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('')+'</dl><div class="notice">'+d.warnings.map(t).join('<br>')+'</div>'+
+          '<button class="btn" data-temp="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>История температуры</button></article>';
+        }
+        async function loadSmart(){
+          try{
+            const r=await fetch('api/smart',{cache:'no-store'}),s=await r.json();
+            if(!delayBox.disabled&&document.activeElement!==delayBox)delayBox.value=s.interval_sec;
+            elSmart('checkTime').textContent=!s.checked_at?'Ожидание сборщика SMART':s.stale?'Нет свежих данных SMART':s.drives.length+' накопит. · '+fmtTs(s.checked_at)+' · н/д — нет данных';
+            const stamp=[s.checked_at,s.stale,allDisks.map(x=>x.key).join()].join('|');
+            if(stamp===revision)return;
+            revision=stamp;
+            elSmart('physical').innerHTML=s.drives.map(smartCard).join('');
+            elSmart('physical').querySelectorAll('[data-temp]').forEach((btn,i)=>btn.onclick=()=>{
+              activeDrive=btn.dataset.temp;elSmart('tempTitle').textContent='Температура · '+(s.drives[i].model||s.drives[i].device);
+              dlg.showModal();loadTemps();
+            });
+            if(dlg.open)loadTemps();
+          }catch(e){elSmart('checkTime').textContent='Ошибка связи со SMART'}
+        }
+        delayBox.onchange=async()=>{
+          delayBox.disabled=true;
+          try{
+            let r=await fetch('api/smart/interval',{method:'POST',headers:{'X-Disk-Status':'ui'},body:delayBox.value});
+            if(!r.ok)throw Error();
+          }catch(e){alert('Не удалось сохранить интервал SMART')}
+          finally{delayBox.disabled=false;loadSmart()}
+        };
+        elSmart('periods').onclick=e=>{if(e.target.value){spanSec=Number(e.target.value);loadTemps()}};
+        async function loadTemps(){
+          const rev=++requestId;
+          elSmart('periods').querySelectorAll('button').forEach(b=>b.classList.toggle('active',Number(b.value)===spanSec));
+          series=[];paintTemps();
+          try{
+            const r=await fetch('api/smart/temperatures?id='+activeDrive+'&range='+spanSec);
+            const v=await r.json();if(rev!==requestId)return;
+            series=v.points;paintTemps();
+          }catch(e){elSmart('reading').textContent='Не удалось загрузить историю'}
+        }
+        function paintTemps(px){
+          if(!dlg.open)return;
+          const w=plot.clientWidth,h=plot.clientHeight,dpr=devicePixelRatio,ctx=plot.getContext('2d');
+          plot.width=w*dpr;plot.height=h*dpr;ctx.scale(dpr,dpr);
+          const out=elSmart('reading');
+          if(!series.length){out.textContent='За этот период измерений нет';return}
+          const end=Math.max(Date.now()/1000,series[series.length-1].ts),start=end-spanSec;
+          let lo=Infinity,hi=-Infinity;
+          for(const p of series){lo=Math.min(lo,p.temperature_c);hi=Math.max(hi,p.temperature_c)}
+          const x=p=>45+(w-62)*(p.ts-start)/spanSec,y=v=>15+(h-53)*(hi+2-v)/(hi-lo+4);
+          ctx.font='12px system-ui';ctx.fillStyle='#94a3b8';ctx.strokeStyle='#263953';
+          for(let i=0;i<5;i++){
+            let v=lo-2+i*(hi-lo+4)/4;
+            ctx.fillText(v.toFixed(1)+'°',0,y(v)+4);ctx.beginPath();ctx.moveTo(45,y(v));ctx.lineTo(w-17,y(v));ctx.stroke();
+          }
+          for(let i=0;i<= (w<500?2:4);i++){
+            let a=i/(w<500?2:4),dt=new Date((start+a*spanSec)*1000);
+            ctx.textAlign=a===1?'right':a===0?'left':'center';
+            ctx.fillText(spanSec>86400?dt.toLocaleDateString('ru-RU',{day:'2-digit',month:'2-digit'}):dt.toTimeString().slice(0,5),45+(w-62)*a,h-10);
+          }
+          ctx.strokeStyle='#38bdf8';ctx.lineWidth=2;ctx.beginPath();
+          let prev=null,near=series[series.length-1];
+          for(const p of series){
+            if(!prev||p.ts-prev.ts>1.8*Math.max(p.interval_sec,prev.interval_sec)){ctx.moveTo(x(p)-1,y(p.temperature_c))}
+            ctx.lineTo(x(p),y(p.temperature_c));prev=p;
+            if(px!=null&&Math.abs(x(p)-px)<Math.abs(x(near)-px))near=p;
+          }
+          ctx.stroke();ctx.fillStyle='#67e8f9';ctx.beginPath();ctx.arc(x(near),y(near.temperature_c),4,0,Math.PI*2);ctx.fill();
+          out.textContent=fmtTs(near.ts)+' · '+near.temperature_c+' °C   /   Мин. '+lo+' °C · Макс. '+hi+' °C';
+        }
+        let frame;
+        plot.onpointermove=e=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>paintTemps(e.offsetX))};
+        plot.onpointerleave=()=>paintTemps();
+        window.addEventListener('resize',()=>paintTemps());
+        loadSmart();setInterval(loadSmart,10000);
+
         load();
         setTimeout(loadLiveIo,700);
         setInterval(load,5000);
@@ -1937,6 +2198,23 @@ services:
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+
+            def do_POST(self):
+                if self.headers.get('X-Disk-Status')!='ui':
+                    return self.send_error(403)
+                if self.path=='/api/history/clear':
+                    return self.send_json(clear_history())
+                if self.path!='/api/smart/interval':
+                    return self.send_error(404)
+                if self.headers.get('Content-Length') not in ('2','3','4'):
+                    return self.send_error(400)
+                val=self.rfile.read(int(self.headers['Content-Length']))
+                if val not in [str(i).encode() for i in INTERVALS]:
+                    return self.send_error(400)
+                tmp=STATE/uuid.uuid4().hex
+                tmp.write_bytes(val)
+                tmp.replace(STATE/'interval')
+                self.send_json(dict(interval_sec=interval()))
 
             def do_GET(self):
                 parsed = urlparse(self.path)
@@ -1965,9 +2243,11 @@ services:
                     self.send_json(get_live_io_data())
                     return
 
-                if path == "/api/history/clear":
-                    self.send_json(clear_history())
-                    return
+                if path == "/api/smart":
+                    return self.send_json(snapshot())
+                if path == "/api/smart/temperatures":
+                    data=temperatures(query.get("id",[""])[0],query.get("range",["86400"])[0])
+                    return self.send_json(data) if data else self.send_error(400)
 
                 if path == "/api/top/start":
                     self.send_json(start_top_job(query))
@@ -1989,8 +2269,308 @@ services:
 
 
         init_db()
+        setup_smart()
+        threading.Thread(target=recorder,daemon=True).start()
+        threading.Thread(target=ThreadingHTTPServer(("0.0.0.0",18764),Reader).serve_forever,daemon=True).start()
         compact_history(True)
         threading.Thread(target=sampler_loop, daemon=True).start()
         ThreadingHTTPServer(("0.0.0.0", 8080), Handler).serve_forever()
         PY
-        python /tmp/server.py
+        exec python /tmp/server.py
+
+  smart:
+    image: python:3.12-alpine
+    restart: unless-stopped
+    network_mode: none
+    cap_drop: [ALL]
+    cap_add: [SYS_RAWIO, SYS_ADMIN]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:size=8m,noexec,nosuid
+    volumes:
+      - /usr:/native:ro
+      - /dev:/devices:ro
+      - ${UMBREL_ROOT}/app-data/ilya-disk-status/data/smart:/state
+    device_cgroup_rules:
+      - "b 8:* rw"
+      - "b 259:* rw"
+      - "b 3:* rw"
+      - "b 22:* rw"
+      - "b 65:* rw"
+      - "b 66:* rw"
+      - "b 67:* rw"
+      - "b 68:* rw"
+      - "b 69:* rw"
+      - "b 70:* rw"
+      - "b 71:* rw"
+      - "b 128:* rw"
+      - "b 129:* rw"
+      - "b 130:* rw"
+      - "b 131:* rw"
+      - "b 132:* rw"
+      - "b 133:* rw"
+      - "b 134:* rw"
+      - "b 135:* rw"
+    command:
+      - sh
+      - -c
+      - |
+        cat > /tmp/worker.py <<'PY'
+        import os, re, time, json, hashlib, subprocess, platform, shutil
+        from pathlib import Path
+
+        ROOT = Path('/state')
+        BLOCK = Path('/sys/block')
+        DEV = Path('/devices')
+        modes = {}
+        known = {}
+        activity = {}
+
+        def read(path):
+            try:
+                return path.read_text(errors='replace').strip()
+            except OSError:
+                return ''
+
+        def digest(value):
+            return hashlib.sha256(value.encode()).hexdigest()[:32]
+
+        def binary():
+            if shutil.which('smartctl'):
+                return [shutil.which('smartctl')]
+            arch = platform.machine()
+            lib = '/native/lib/' + arch + '-linux-gnu'
+            loader = lib + '/' + {'x86_64':'ld-linux-x86-64.so.2','aarch64':'ld-linux-aarch64.so.1'}.get(arch,'ld.so')
+            tool = '/native/sbin/smartctl'
+            if os.path.isfile(loader) and os.path.isfile(tool):
+                return [loader, '--library-path', lib + ':/native/lib', tool]
+            return []
+
+        def identity(doc, sysid, session):
+            serial = str(doc.get('serial_number') or '').strip()
+            w = doc.get('wwn') or {}
+            if serial and len(set(serial)) > 1 and serial.lower() not in ('unknown','none','n/a'):
+                return digest('sn:'+str(doc.get('model_name') or doc.get('product') or '')+'|'+serial), 'serial'
+            if w.get('id'):
+                return digest('wwn:'+json.dumps(w,sort_keys=True)), 'wwn'
+            if sysid and not re.fullmatch(r'(?:naa\.|eui\.)?0+',sysid):
+                return digest('sys:'+sysid), 'sysfs'
+            return digest('session:'+session), 'session'
+
+        def metrics(d, code, typ):
+            nv = d.get('nvme_smart_health_information_log') or {}
+            rows = (d.get('ata_smart_attributes') or {}).get('table') or []
+            ids = {x.get('id'):x for x in rows}
+            def raw(i):
+                return ids.get(i,{}).get('raw',{}).get('value')
+            def first(*values):
+                return next((v for v in values if type(v) in (float,int)),None)
+            def total(direction):
+                units = nv.get('data_units_'+direction)
+                if isinstance(units,int):
+                    return units * 512000
+                # ATA Device Statistics counts logical sectors, unlike vendor-specific 241/242.
+                label = 'Logical Sectors '+direction.title()
+                size = d.get('logical_block_size')
+                for page in d.get('ata_device_statistics',{}).get('pages',[]):
+                    for row in page.get('table',[]):
+                        if row.get('name') == label and isinstance(size,int) and isinstance(row.get('value'),int):
+                            return row['value'] * size
+                scsi = d.get('scsi_'+('write' if direction=='written' else 'read')+'_gb')
+                if isinstance(scsi,(int,float)):
+                    return int(scsi*1000000000)
+            temp = first(d.get('temperature',{}).get('current'),nv.get('temperature'))
+            if temp is not None and not -60 <= temp <= 150:
+                temp = None
+            wear = first(nv.get('percentage_used'),d.get('scsi_percentage_used_endurance_indicator'))
+            if typ=='SSD' and wear is None:
+                for x in rows:
+                    if x.get('name') in ('Percent_Lifetime_Remain','SSD_Life_Left','Remaining_Lifetime_Perc','Media_Wearout_Indicator'):
+                        left = x.get('value')
+                        if isinstance(left,int) and 0<=left<=100:
+                            wear = 100-left
+                            break
+                for page in d.get('ata_device_statistics',{}).get('pages',[]):
+                    for x in page.get('table',[]):
+                        if x.get('name')=='Percentage Used Endurance Indicator':
+                            wear = first(x.get('value'),wear)
+            passed = d.get('smart_status',{}).get('passed')
+            if code & 8:
+                passed = False
+            r = dict(temperature_c=temp,smart_passed=passed,
+                power_on_hours=first(d.get('power_on_time',{}).get('hours'),nv.get('power_on_hours'),raw(9) if ids.get(9,{}).get('name')=='Power_On_Hours' else None),
+                power_cycles=first(d.get('power_cycle_count'),nv.get('power_cycles'),raw(12) if ids.get(12,{}).get('name')=='Power_Cycle_Count' else None),
+                reallocated=raw(5) if typ!='SSD' else None,pending=raw(197) if typ!='SSD' else None,
+                uncorrectable=raw(198) if typ!='SSD' else None,wear_percent=wear,
+                remaining_percent=max(0,100-wear) if wear is not None else None,
+                bytes_read=total('read'),bytes_written=total('written'),
+                media_errors=nv.get('media_errors'),critical_warning=nv.get('critical_warning'),
+                spare_percent=nv.get('available_spare'),spare_threshold=nv.get('available_spare_threshold'))
+            alerts=[]
+            if passed is False:
+                alerts.append('SMART сообщает об отказе')
+            if code&16 or any(x.get('when_failed')=='now' for x in rows):
+                alerts.append('Достигнут порог атрибута SMART')
+            if code&32:
+                alerts.append('Ранее превышался порог SMART')
+            if code&4 and passed is None:
+                alerts.append('Часть команд SMART не выполнена')
+            for key,label in [('reallocated','Переназначенные сектора'),('pending','Нестабильные сектора'),('uncorrectable','Неисправимые сектора'),('media_errors','Ошибки носителя'),('critical_warning','Код предупреждения NVMe')]:
+                if r[key]:
+                    alerts.append(label+': '+str(r[key]))
+            if temp is not None and temp >= (55 if typ=='HDD' else 70):
+                alerts.append('Высокая температура')
+            if wear is not None and wear>=90:
+                alerts.append('Расчётный ресурс близок к исчерпанию')
+            if r['spare_percent'] is not None and r['spare_threshold'] is not None and r['spare_percent']<r['spare_threshold']:
+                alerts.append('Резерв NVMe ниже порога')
+            return dict(r,warnings=alerts)
+
+        def query(cmd, path, mode, protect):
+            args = cmd+['-j','-i','-A','-H','-d',mode]
+            if Path('/native/share/smartmontools/drivedb.h').is_file():
+                args += ['-B','/native/share/smartmontools/drivedb.h']
+            if protect:
+                args += ['-n','standby,99,98']
+            if mode.startswith('sat') or mode=='ata':
+                args += ['-l','devstat,1','-l','devstat,7']
+            proc = subprocess.run(args+[str(path)],capture_output=True,timeout=8)
+            try:
+                doc=json.loads(proc.stdout)
+            except ValueError:
+                doc={}
+            return proc.returncode,doc
+
+        def choose(p,vid,rotating,active):
+            if p.name.startswith('nvme'):
+                return ['nvme']
+            usb={'0bda':'sntrealtek','174c':'sntasmedia','152d':'sntjmicron'}.get(vid)
+            choices=['sat','sat,12']
+            if usb and (not rotating or active):
+                choices.insert(0,usb)
+            if not rotating:
+                choices.extend(['auto','scsi'])
+            return choices
+
+        def device(p,cmd):
+            name=p.name
+            path=DEV/name
+            real=p.resolve()
+            seq=read(p/'diskseq')
+            session=read(Path('/proc/sys/kernel/random/boot_id'))+str(real)+seq
+            vid=next((read(x/'idVendor') for x in real.parents if (x/'idVendor').exists()),'')
+            product=next((read(x/'idProduct') for x in real.parents if (x/'idVendor').exists()),'')
+            bridge_nvme=(vid,product) in {('0bda','9210'),('0bda','9211'),('174c','2362'),('174c','2364'),('152d','0583')}
+            model=read(p/'device/model') or None
+            sysid=read(p/'wwid') or read(p/'device/wwid') or read(p/'device/serial')
+            nv=name.startswith('nvme')
+            rotating=not nv and read(p/'queue/rotational')!='0'
+            typ='HDD' if rotating else 'SSD'
+            stat=read(p/'stat').split()
+            counter=stat[2:3]+stat[6:7]
+            active=bool(counter and session in activity and counter!=activity[session])
+            activity[session]=counter
+            doc,code,mode,state={},0,None,'unsupported'
+            if not cmd:
+                state='smartctl_missing'
+            elif not path.exists():
+                state='device_missing'
+            elif read(p/'device/power/runtime_status')=='suspended':
+                state='sleeping'
+            else:
+                choices=choose(p,vid,rotating,active or bridge_nvme)
+                cached=modes.get(session)
+                if cached:
+                    choices=[cached]+[m for m in choices if m!=cached]
+                for m in choices:
+                    try:
+                        status,data=query(cmd,path,m,rotating and m.startswith('sat'))
+                    except subprocess.TimeoutExpired:
+                        state='timeout'
+                        break
+                    except OSError:
+                        state='access_error'
+                        break
+                    msg=' '.join(str(x.get('string','')) for x in data.get('smartctl',{}).get('messages',[])).lower()
+                    if (status==99 and not data.get('smart_status')) or 'standby mode' in msg or 'sleep mode' in msg:
+                        state='sleeping'
+                        break
+                    if status==98 and not data.get('smart_status'):
+                        state='power_check_unavailable'
+                        continue
+                    if 'permission denied' in msg or 'operation not permitted' in msg:
+                        state='access_denied'
+                    if status in (126,127):
+                        state='smartctl_error'
+                        break
+                    if status < 0:
+                        state='smartctl_error'
+                        break
+                    if not any(k in data for k in ('smart_status','temperature','ata_smart_attributes','nvme_smart_health_information_log','power_on_time')):
+                        continue
+                    doc,code,mode,state=data,status,m,'ok'
+                    modes[session]=m
+                    break
+            if seq and read(p/'diskseq')!=seq:
+                raise ValueError('reconnected')
+            if bridge_nvme and mode is None:
+                typ='SSD'
+            if 'nvme_smart_health_information_log' in doc or doc.get('rotation_rate')==0:
+                typ='SSD'
+            elif doc.get('rotation_rate',0)>0:
+                typ='HDD'
+            ident,basis=identity(doc,sysid,session)
+            model=doc.get('model_name') or doc.get('product') or model
+            if doc:
+                known[session]=(ident,basis,model,typ)
+            elif seq and session in known:
+                ident,basis,model,typ=known[session]
+            info=metrics(doc,code,typ)
+            if basis=='session':
+                info['warnings'].append('Нет надёжного постоянного ID')
+            return dict(info,id=ident,id_source=basis,device='/dev/'+name,model=model,kind=typ,
+                transport='NVMe' if nv else 'USB' if vid else 'ATA/SCSI',mode=mode,state=state,
+                checked_at=int(time.time()),partitions=[x.name for x in p.glob(name+'*') if (x/'partition').exists()])
+
+        def cycle():
+            cmd=binary()
+            disks=[]
+            for p in sorted(BLOCK.iterdir()):
+                if not re.fullmatch('sd[a-z]+|nvme[0-9]+n[0-9]+|hd[a-z]+',p.name):
+                    continue
+                if read(p/'device/type') not in ('','0') or read(p/'size')=='0':
+                    continue
+                try:
+                    disks.append(device(p,cmd))
+                except Exception as e:
+                    print(p.name,type(e).__name__,flush=True)
+                    disks.append(dict(metrics({},0,'unknown'),id=digest('error:'+str(p.resolve())),id_source='session',
+                        device='/dev/'+p.name,model=read(p/'device/model') or None,kind='unknown',transport='unknown',
+                        mode=None,state='access_error',checked_at=int(time.time()),partitions=[]))
+            for d in disks:
+                if sum(x['id']==d['id'] for x in disks)>1:
+                    d['state']='duplicate_id'
+                    d['warnings'].append('Совпадают идентификаторы, история приостановлена')
+            tmp=ROOT/'snapshot.tmp'
+            tmp.write_text(json.dumps(dict(checked_at=int(time.time()),drives=disks)))
+            tmp.replace(ROOT/'snapshot.json')
+
+        def run():
+            while True:
+                start=time.monotonic()
+                try:
+                    cycle()
+                except Exception as e:
+                    print(type(e).__name__,flush=True)
+                while True:
+                    val=read(ROOT/'interval')
+                    delay=int(val) if val in ('30','60','120','300','600','1800','3600') else 60
+                    if time.monotonic()-start>=delay:
+                        break
+                    time.sleep(2)
+
+        if __name__=='__main__':
+            run()
+        PY
+        exec python /tmp/worker.py
