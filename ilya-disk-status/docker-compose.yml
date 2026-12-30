@@ -29,7 +29,7 @@ services:
         import time
         import uuid
 
-        APP_VERSION = "1.7.0"
+        APP_VERSION = "1.8.0"
         HOSTROOT = "/hostroot"
         SYSTEM_PATH = "/umbrel-root"
         HOST_UMBREL_ROOT = "${UMBREL_ROOT}".rstrip("/")
@@ -1104,7 +1104,7 @@ services:
             global stats_cache
             with db_lock:
                 conn = sqlite3.connect(DB_PATH)
-                for table_name in ("samples", "samples_10s", "samples_60s", "disk_state", "temperatures"):
+                for table_name in ("samples", "samples_10s", "samples_60s", "disk_state", "temperatures", "drive_log", "drive_cache"):
                     conn.execute(f"delete from {table_name}")
                 conn.commit()
                 conn.execute("vacuum")
@@ -1427,6 +1427,11 @@ services:
                 c.execute('create table if not exists temperatures (id text, ts integer, c real, interval_sec integer, primary key(id,ts)) without rowid')
                 c.execute('create index if not exists temperatures_ts on temperatures(ts)')
 
+                c.execute('create table if not exists drive_cache (id text primary key,data text)')
+                c.execute('create table if not exists drive_log (id text,ts integer,state text,gap integer,detail text)')
+                c.execute('create index if not exists drive_events on drive_log(id,ts)')
+                c.execute('create index if not exists drive_expiry on drive_log(ts)')
+
         def interval():
             try:
                 v=int((STATE/'interval').read_text())
@@ -1447,7 +1452,7 @@ services:
             if snap['stale']:
                 for d in snap['drives']:
                     d['state']='stale'
-                    for k in ('temperature_c','smart_passed','wear_percent','remaining_percent','power_on_hours','power_cycles','media_errors','reallocated','pending','uncorrectable','bytes_read','bytes_written','spare_percent','spare_threshold','critical_warning'):
+                    for k in ('start_stop','load_cycles','temperature_c','smart_passed','wear_percent','remaining_percent','power_on_hours','power_cycles','media_errors','reallocated','pending','uncorrectable','bytes_read','bytes_written','spare_percent','spare_threshold','critical_warning'):
                         d[k]=None
             return snap
 
@@ -1455,10 +1460,110 @@ services:
             if snap['stale']:
                 return
             with db_lock,closing(sqlite3.connect(DB_PATH)) as c,c:
+                record_drives(c,snap)
                 c.executemany('insert or ignore into temperatures values(?,?,?,?)',
                     [(x['id'],x['checked_at'],x['temperature_c'],snap['interval_sec']) for x in snap['drives']
                      if x['state']=='ok' and x['temperature_c'] is not None])
                 c.execute('delete from temperatures where ts<?',(now_ts()-TIER60_KEEP_SEC,))
+
+        COUNTERS={'power_cycles':'Включения','start_stop':'Старт/стоп','load_cycles':'Парковки'}
+        live_activity={}
+
+        def record_drives(c,snap):
+            stamp=snap['checked_at']
+            previous={k:json.loads(v) for k,v in c.execute('select id,data from drive_cache')}
+            seen=set()
+            for d in snap['drives']:
+                key=d['id']
+                seen.add(key)
+                if d['state']=='duplicate_id':
+                    continue
+                entry=previous.get(key,{})
+                ts=d['checked_at']
+                changes=[]
+                old=entry.get('last',{})
+                if d['state']=='ok':
+                    for field,label in COUNTERS.items():
+                        a,b=old.get(field),d.get(field)
+                        if None not in (a,b) and a!=b:
+                            changes.append(label+(' +'+str(b-a) if b>a else ' · счётчик уменьшился'))
+                    if d['warnings']!=old.get('warnings',[]):
+                        changes.extend(d['warnings'] or ['Предупреждения сняты'])
+                    entry['last']=d
+                if entry.get('state')!=d['state'] or changes:
+                    c.execute('insert into drive_log values(?,?,?,?,?)',(key,ts,d['state'],0,' · '.join(changes)))
+                entry.update(state=d['state'],ts=stamp)
+                c.execute('insert or replace into drive_cache values(?,?)',(key,json.dumps(entry)))
+            for key,entry in previous.items():
+                if key in seen:
+                    continue
+                if stamp-entry['ts']>TIER60_KEEP_SEC:
+                    c.execute('delete from drive_cache where id=?',(key,))
+                elif entry['state']!='offline':
+                    entry['state']='offline'
+                    c.execute('insert into drive_log values(?,?,?,?,?)',(key,stamp,'offline',0,''))
+                    c.execute('update drive_cache set data=? where id=?',(json.dumps(entry),key))
+            c.execute('delete from drive_log where ts<?',(stamp-TIER60_KEEP_SEC,))
+
+        def observe(snap,stats,now):
+            global live_activity
+            updated={}
+            events=[]
+            for d in snap['drives']:
+                if d['state'] in ('duplicate_id','stale'):
+                    continue
+                key=d['id']
+                dev=d['device'].split('/')[-1]
+                stat=stats.get(dev)
+                if not stat:
+                    continue
+                seq=d.get('diskseq')
+                try:
+                    if seq and (Path('/sys/block')/dev/'diskseq').read_text().strip()!=seq:
+                        continue
+                except OSError:
+                    continue
+                counts=(stat['reads'],stat['writes'])
+                prev=live_activity.get(key)
+                if not prev or not 0<=now-prev['ts']<=5 or prev['dev']!=(dev,seq) or any(x<y for x,y in zip(counts,prev['counts'])):
+                    prev=dict(counts=counts,since=now,last=None)
+                busy=counts!=prev['counts']
+                gap=now-prev['since']
+                if busy and gap>=60:
+                    events.append((key,now,'io',gap,''))
+                updated[key]=dict(ts=now,dev=(dev,seq),counts=counts,since=now if busy else prev['since'],
+                                  last=now if busy else prev['last'])
+            live_activity=updated
+            if events:
+                with db_lock,closing(sqlite3.connect(DB_PATH)) as c,c:
+                    c.executemany('insert into drive_log values(?,?,?,?,?)',events)
+
+        def dashboard():
+            snap=snapshot()
+            now=now_ts()
+            with closing(sqlite3.connect(DB_PATH)) as c:
+                for d in snap['drives']:
+                    if d['state']=='duplicate_id':
+                        continue
+                    key=d['id']
+                    row=c.execute('select data from drive_cache where id=?',(key,)).fetchone()
+                    if row and d['state']!='ok':
+                        d['last']=json.loads(row[0]).get('last')
+                    if d.get('temperature_c') is None:
+                        d['old_temp']=c.execute('select ts,c from temperatures where id=? order by ts desc limit 1',(key,)).fetchone()
+                    sample=live_activity.get(key)
+                    if sample and 0<=now-sample['ts']<=5 and not snap['stale']:
+                        d.update(idle=sample['ts']-sample['since'],last_io=sample['last'])
+            return snap
+
+        def drive_log(key,span):
+            if not re.fullmatch('[0-9a-f]{32}',key) or span not in ('86400','604800','2592000'):
+                return None
+            with closing(sqlite3.connect(DB_PATH)) as c:
+                args=(key,now_ts()-int(span))
+                rows=c.execute('select ts,state,gap,detail from drive_log where id=? and ts>=? order by ts desc limit 201',args).fetchall()
+                counts=c.execute('select count(*),sum(gap>=900),sum(gap>=1800),sum(gap>=3600),max(gap) from drive_log where id=? and ts>=? and state="io"',args).fetchone()
+            return dict(events=rows[:200],more=len(rows)>200,counts=[v or 0 for v in counts])
 
         def recorder():
             last=None
@@ -1466,13 +1571,16 @@ services:
                 try:
                     stamp=(STATE/'snapshot.json').stat().st_mtime_ns
                     if stamp!=last:
-                        ingest(snapshot())
+                        current=snapshot()
+                        ingest(current)
                         last=stamp
+                    if current.get('checked_at') and now_ts()-current["checked_at"]<=2*interval()+30:
+                        observe(current,read_diskstats(),now_ts())
                 except FileNotFoundError:
                     pass
                 except Exception as e:
                     print('Temperature recorder',type(e).__name__,flush=True)
-                time.sleep(3)
+                time.sleep(1)
 
         def temperatures(key,span):
             if not re.fullmatch('[0-9a-f]{32}',key) or span not in ('3600','21600','86400','604800','2592000'):
@@ -1614,6 +1722,20 @@ services:
         #thermPlot{width:100%;height:min(46vh,360px);display:block;cursor:crosshair}
         #reading{font-size:14px;color:#93c5fd;margin-top:12px;min-height:22px}
         @media(max-width:410px){.grid{grid-template-columns:minmax(0,1fr)}.wrap{padding:0 12px}.card{padding:15px}}
+        #journal{width:min(720px,94vw);max-height:85vh;background:#0f172a;color:#e2e8f0;border:1px solid #334155;padding:22px;border-radius:22px}
+        #journal::backdrop{background:rgba(2,6,23,.78)}
+        #logRows .event{display:grid;grid-template-columns:155px 1fr;gap:8px;padding:12px 0;border-top:1px solid #263549;font-size:14px;overflow-wrap:anywhere}
+        #logRows time,#logRows p,.ioLine{color:#9eb4d2;font-size:13px;line-height:1.55}
+        .ioLine{margin:10px 0 0}
+        #physical .notice{overflow-wrap:anywhere}
+        #physical .btn+.btn{margin-top:8px}
+        .gaps{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+        .gaps div{background:#020617;border-radius:12px;padding:12px;flex:1;white-space:nowrap;color:#9eb4d2;font-size:13px}
+        .gaps strong{display:block;color:#62dfc2;font-size:22px;margin-top:6px}
+        @media(max-width:540px){#logRows .event{grid-template-columns:1fr}#journal{padding:16px}}
+        #physical .name{overflow-wrap:anywhere}
+        #physical .top>div:first-child{min-width:0}
+        #physical .degree{font-size:20px}
         </style>
         </head>
         <body>
@@ -1632,6 +1754,11 @@ services:
             <div class="modalHead"><b id="tempTitle"></b><button class="close" onclick="this.closest('dialog').close()">Закрыть</button></div>
             <div class="toolbar" id="periods"><button class="pill" value="3600">1 ч</button><button class="pill" value="21600">6 ч</button><button class="pill active" value="86400">24 ч</button><button class="pill" value="604800">7 дней</button><button class="pill" value="2592000">30 дней</button></div>
             <canvas id="thermPlot"></canvas><div id="reading"></div>
+          </dialog>
+          <dialog id="journal">
+            <div class="modalHead"><b id="logTitle"></b><button class="close" onclick="this.closest('dialog').close()">Закрыть</button></div>
+            <div class="toolbar"><select id="logRange" class="pill" aria-label="Период журнала"><option value="86400">24 часа</option><option value="604800">7 дней</option><option value="2592000">30 дней</option></select><button class="btn" id="logReload">Обновить</button></div>
+            <div id="logRows"></div>
           </dialog>
           <div class="footer" id="updated"></div>
         </div>
@@ -1741,7 +1868,7 @@ services:
         async function clearHistory(){
           const totalMb = latestHistoryStats ? latestHistoryStats.db_size_mb : 0;
           const rows = latestHistoryStats ? latestHistoryStats.total_rows : 0;
-          const ok = confirm("Стереть историю дисков, включая температуры?\\n\\nБудет удалено примерно: "+totalMb+" MB\\nЗаписей: "+rows+"\\n\\nТекущие карточки дисков останутся, но графики начнутся заново.");
+          const ok = confirm("Стереть историю дисков, включая температуры и журнал активности?\\n\\nБудет удалено примерно: "+totalMb+" MB\\nЗаписей: "+rows+"\\n\\nТекущие карточки дисков останутся, но графики начнутся заново.");
           if(!ok)return;
           const r=await fetch("api/history/clear",{method:"POST",headers:{"X-Disk-Status":"ui"}});
           const d=await r.json();
@@ -2092,34 +2219,75 @@ services:
         const states={ok:'Опрос завершён',sleeping:'Спящий режим',unsupported:'SMART недоступен',access_denied:'Нет доступа к устройству',access_error:'Ошибка доступа',timeout:'Время ожидания истекло',device_missing:'Нет устройства',smartctl_missing:'Не найден smartctl',smartctl_error:'Ошибка запуска smartctl',power_check_unavailable:'Мост не сообщает режим сна',stale:'Данные устарели',duplicate_id:'Совпадают ID'};
         const delayBox=elSmart('delay'),dlg=elSmart('thermal'),plot=elSmart('thermPlot');
         let activeDrive='',spanSec=86400,series=[],revision='',requestId=0;
-        function smartCard(d){
+        Object.assign(states,{offline:'Диск пропал из списка',suspended:'Устройство приостановлено ОС',sleeping:'Сон при опросе SMART'});
+        function duration(s){
+          if(s<60)return s+' с';
+          return (s>=3600?Math.floor(s/3600)+' ч ':'')+Math.floor(s%3600/60)+' мин';
+        }
+        function activityLine(d){
+          if(d.idle==null)return 'Нет свежей статистики I/O';
+          if(d.idle<2&&d.last_io)return 'Чтение или запись · '+fmtTs(d.last_io);
+          return 'Без I/O '+(d.last_io?'':'≥ ')+duration(d.idle)+(d.last_io?' · с '+fmtTs(d.last_io):'');
+        }
+        let logKey='',logRequest=0;
+        async function showLog(){
+          const rev=++logRequest,out=elSmart('logRows');
+          out.textContent='Загрузка…';
+          try{
+            const response=await fetch('api/smart/log?id='+encodeURIComponent(logKey)+'&range='+elSmart('logRange').value,{cache:'no-store'});
+            if(!response.ok)throw Error();
+            const data=await response.json();
+            if(rev!==logRequest)return;
+            const c=data.counts;
+            out.innerHTML='<b>Возвраты к работе после паузы</b><div class="gaps">'+[1,15,30,60].map((v,i)=>'<div>от '+v+' мин<strong>'+c[i]+'</strong></div>').join('')+'</div>'+
+            '<p>'+(c[4]?'Самая длинная завершённая пауза — '+duration(c[4])+'. ':'')+'Пауза 65 минут входит во все четыре группы. Отсутствие чтения и записи не подтверждает сон. Режим питания известен только на момент опроса SMART.</p>'+
+            '<p>Изменения счётчиков показаны на момент обнаружения относительно предыдущего успешного опроса.'+(data.more?' Показаны последние 200 событий.':'')+'</p>'+
+            (data.events.map(([ts,state,gap,detail])=>'<div class="event"><time>'+fmtTs(ts)+'</time><div>'+(state==='io'?'I/O после паузы '+duration(gap):t(states[state]||state))+(detail?'<br>'+t(detail):'')+'</div></div>').join('')||'<p>За этот период событий нет.</p>');
+          }catch(e){if(rev===logRequest)out.textContent='Не удалось загрузить журнал'}
+        }
+        elSmart('logRange').onchange=elSmart('logReload').onclick=showLog;
+        function smartCard(current){
+          const cached=!!current.last;
+          const d=cached?current.last:current;
+          const tempColor=cached||d.temperature_c==null?'#94a3b8':d.temperature_c>=(d.kind==='HDD'?55:70)?'#fbbf24':'#6dd9ef';
+          const temp=current.temperature_c??current.old_temp?.[1];
+          const oldStamp=current.old_temp?.[0]??(cached?d.checked_at:null);
+
           const valid=d.state==='ok'||d.state==='duplicate_id';
           const unit=(x,u='')=>x==null||!valid?'н/д':Number(x).toLocaleString('ru-RU')+u;
           const gb=x=>unit(x==null?null:Math.round(x/1073741824),' GB');
           const status=!valid||d.smart_passed==null?'Нет данных':d.smart_passed?'Пройден':'Отказ';
           const color=!valid||d.smart_passed==null?'#94a3b8':!d.smart_passed?'#fb7185':d.warnings.length?'#fbbf24':'#34d399';
           let rows=[['Наработка',unit(d.power_on_hours,' ч')],['Включения',unit(d.power_cycles)]];
-          if(d.kind==='HDD')rows.push(['Переназначенные',unit(d.reallocated)],['Нестабильные',unit(d.pending)],['Неисправимые',unit(d.uncorrectable)]);
+          if(d.kind==='HDD')rows.push(['Старт/стоп · 04',unit(d.start_stop)],['Парковки · 193',unit(d.load_cycles)],['Переназначенные',unit(d.reallocated)],['Нестабильные',unit(d.pending)],['Неисправимые',unit(d.uncorrectable)]);
           else rows.push(['Износ',unit(d.wear_percent,' %')],['Остаток ресурса',unit(d.remaining_percent,' %')],['Ошибки носителя',unit(d.media_errors)]);
           rows.push(['Прочитано',gb(d.bytes_read)],['Записано',gb(d.bytes_written)]);
-          let names=allDisks.filter(x=>x.kind!=='network'&&(x.source===d.device||d.partitions.includes(String(x.source).split('/').pop()))).map(x=>t(x.name));
-          return '<article class="card"><div class="top"><div><div class="name">'+t(d.model||'Модель неизвестна')+'</div><div class="badge">'+t(d.kind)+' · '+t(d.transport)+' · '+t(d.device)+'</div></div><div class="degree" style="color:'+color+'">'+unit(d.temperature_c,' °C')+'</div></div>'+
-          '<div style="color:'+color+'">SMART · '+status+'</div><div class="mini">'+(names.length?names.join(' / ')+'<br>':'')+t(states[d.state]||d.state)+' · '+fmtTs(d.checked_at)+'<br>'+t(d.mode||'Режим н/д')+' · ID '+t(d.id.slice(0,10))+'</div>'+
-          '<dl>'+rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('')+'</dl><div class="notice">'+d.warnings.map(t).join('<br>')+'</div>'+
-          '<button class="btn" data-temp="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>История температуры</button></article>';
+          let names=allDisks.filter(x=>x.kind!=='network'&&(x.source===current.device||current.partitions.includes(String(x.source).split('/').pop()))).map(x=>t(x.name));
+          return '<article class="card"><div class="top"><div><div class="name">'+t(d.model||'Модель неизвестна')+'</div><div class="badge">'+t(d.kind)+' · '+t(d.transport)+' · '+t(current.device)+'</div></div><div class="degree" style="color:'+tempColor+'">'+(temp==null?'н/д':(oldStamp?'арх. ':'')+temp+' °C')+'</div></div>'+
+          '<div style="color:'+color+'">SMART · '+(cached?'было · ':'')+status+'</div><div class="mini">'+(names.length?names.join(' / ')+'<br>':'')+t(states[current.state]||current.state)+' · '+fmtTs(current.checked_at)+(cached?'<br>Архив SMART · '+fmtTs(d.checked_at):'')+(oldStamp&&temp!=null?'<br>Последняя температура · '+fmtTs(oldStamp):'')+'<br>'+t(d.mode||'Режим н/д')+' · ID '+t(d.id.slice(0,10))+'</div>'+
+          '<div class="ioLine" data-io="'+t(d.id)+'">'+activityLine(current)+'</div><dl>'+rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('')+'</dl><div class="notice">'+d.warnings.map(t).join('<br>')+'</div>'+
+          '<button class="btn" data-temp="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>История температуры</button><button class="btn" data-log="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>Журнал активности</button></article>';
         }
         async function loadSmart(){
           try{
             const r=await fetch('api/smart',{cache:'no-store'}),s=await r.json();
             if(!delayBox.disabled&&document.activeElement!==delayBox)delayBox.value=s.interval_sec;
             elSmart('checkTime').textContent=!s.checked_at?'Ожидание сборщика SMART':s.stale?'Нет свежих данных SMART':s.drives.length+' накопит. · '+fmtTs(s.checked_at)+' · н/д — нет данных';
-            const stamp=[s.checked_at,s.stale,allDisks.map(x=>x.key).join()].join('|');
-            if(stamp===revision)return;
+            const stamp=[s.checked_at,s.stale,s.drives.map(d=>[d.last?.checked_at,d.old_temp?.[0]]).join(),allDisks.map(x=>x.key).join()].join('|');
+            if(stamp===revision){
+              elSmart('physical').querySelectorAll('[data-io]').forEach((line,i)=>line.textContent=activityLine(s.drives[i]));
+              return;
+            }
             revision=stamp;
             elSmart('physical').innerHTML=s.drives.map(smartCard).join('');
             elSmart('physical').querySelectorAll('[data-temp]').forEach((btn,i)=>btn.onclick=()=>{
               activeDrive=btn.dataset.temp;elSmart('tempTitle').textContent='Температура · '+(s.drives[i].model||s.drives[i].device);
               dlg.showModal();loadTemps();
+            });
+            elSmart('physical').querySelectorAll('[data-log]').forEach((btn,i)=>btn.onclick=()=>{
+              logKey=btn.dataset.log;
+              elSmart('logTitle').textContent='Журнал · '+(s.drives[i].model||s.drives[i].device);
+              elSmart('journal').showModal();showLog();
             });
             if(dlg.open)loadTemps();
           }catch(e){elSmart('checkTime').textContent='Ошибка связи со SMART'}
@@ -2177,7 +2345,7 @@ services:
         plot.onpointermove=e=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>paintTemps(e.offsetX))};
         plot.onpointerleave=()=>paintTemps();
         window.addEventListener('resize',()=>paintTemps());
-        loadSmart();setInterval(loadSmart,10000);
+        loadSmart();setInterval(loadSmart,3000);
 
         load();
         setTimeout(loadLiveIo,700);
@@ -2244,7 +2412,10 @@ services:
                     return
 
                 if path == "/api/smart":
-                    return self.send_json(snapshot())
+                    return self.send_json(dashboard())
+                if path == "/api/smart/log":
+                    data=drive_log(query.get("id",[""])[0],query.get("range",["86400"])[0])
+                    return self.send_json(data) if data else self.send_error(400)
                 if path == "/api/smart/temperatures":
                     data=temperatures(query.get("id",[""])[0],query.get("range",["86400"])[0])
                     return self.send_json(data) if data else self.send_error(400)
@@ -2398,7 +2569,12 @@ services:
             passed = d.get('smart_status',{}).get('passed')
             if code & 8:
                 passed = False
-            r = dict(temperature_c=temp,smart_passed=passed,
+            def hdd_counter(i, names):
+                if typ=='HDD' and ids.get(i,{}).get('name') in names:
+                    return first(raw(i))
+            r = dict(start_stop=hdd_counter(4,('Start_Stop_Count',)),
+                load_cycles=hdd_counter(193,('Load_Cycle_Count','Load_Unload_Cycle_Count')),
+                temperature_c=temp,smart_passed=passed,
                 power_on_hours=first(d.get('power_on_time',{}).get('hours'),nv.get('power_on_hours'),raw(9) if ids.get(9,{}).get('name')=='Power_On_Hours' else None),
                 power_cycles=first(d.get('power_cycle_count'),nv.get('power_cycles'),raw(12) if ids.get(12,{}).get('name')=='Power_Cycle_Count' else None),
                 reallocated=raw(5) if typ!='SSD' else None,pending=raw(197) if typ!='SSD' else None,
@@ -2410,10 +2586,12 @@ services:
             alerts=[]
             if passed is False:
                 alerts.append('SMART сообщает об отказе')
-            if code&16 or any(x.get('when_failed')=='now' for x in rows):
-                alerts.append('Достигнут порог атрибута SMART')
-            if code&32:
-                alerts.append('Ранее превышался порог SMART')
+            for flag,phase,label in [(16,'now','Сейчас'),(32,'past','Ранее')]:
+                failed=[x for x in rows if x.get('when_failed')==phase]
+                if code & flag and not failed:
+                    alerts.append(label+' достигнут порог SMART · атрибут неизвестен')
+                for x in failed:
+                    alerts.append(f"{label} достигнут порог #{x.get('id')} {x.get('name')} · значение {x.get('value')} / худшее {x.get('worst')} / порог {x.get('thresh')}")
             if code&4 and passed is None:
                 alerts.append('Часть команд SMART не выполнена')
             for key,label in [('reallocated','Переназначенные сектора'),('pending','Нестабильные сектора'),('uncorrectable','Неисправимые сектора'),('media_errors','Ошибки носителя'),('critical_warning','Код предупреждения NVMe')]:
@@ -2477,7 +2655,7 @@ services:
             elif not path.exists():
                 state='device_missing'
             elif read(p/'device/power/runtime_status')=='suspended':
-                state='sleeping'
+                state='suspended'
             else:
                 choices=choose(p,vid,rotating,active or bridge_nvme)
                 cached=modes.get(session)
@@ -2530,8 +2708,13 @@ services:
             if basis=='session':
                 info['warnings'].append('Нет надёжного постоянного ID')
             return dict(info,id=ident,id_source=basis,device='/dev/'+name,model=model,kind=typ,
-                transport='NVMe' if nv else 'USB' if vid else 'ATA/SCSI',mode=mode,state=state,
+                transport='NVMe' if nv else 'USB' if vid else 'ATA/SCSI',mode=mode,state=state,diskseq=seq,
                 checked_at=int(time.time()),partitions=[x.name for x in p.glob(name+'*') if (x/'partition').exists()])
+
+        def inventory():
+            return tuple((p.name,read(p/'diskseq'),str(p.resolve()),read(p/'size'))
+                         for p in sorted(BLOCK.iterdir())
+                         if re.fullmatch('sd[a-z]+|nvme[0-9]+n[0-9]+|hd[a-z]+',p.name))
 
         def cycle():
             cmd=binary()
@@ -2559,14 +2742,20 @@ services:
         def run():
             while True:
                 start=time.monotonic()
+                before=None
                 try:
+                    before=inventory()
                     cycle()
                 except Exception as e:
                     print(type(e).__name__,flush=True)
                 while True:
                     val=read(ROOT/'interval')
                     delay=int(val) if val in ('30','60','120','300','600','1800','3600') else 60
-                    if time.monotonic()-start>=delay:
+                    try:
+                        changed=before is not None and inventory()!=before
+                    except OSError:
+                        changed=False
+                    if time.monotonic()-start>=delay or changed:
                         break
                     time.sleep(2)
 
