@@ -4,7 +4,7 @@ name: Disk Status
 tagline: Disk usage, live I/O, SMART and temperatures
 icon: https://raw.githubusercontent.com/ilyasweg-ai/ilya-umbrel-app-store/main/ilya-disk-status/icon.svg
 category: files
-version: "1.8.0"
+version: "1.9.0"
 port: 8080
 description: >-
   Simple page showing used and free space for Umbrel system/data storage, mounted external disks, network mounts, tiered disk usage history, live disk read/write I/O, and top folders.
@@ -16,7 +16,7 @@ repo: https://github.com/ilyasweg-ai/ilya-umbrel-app-store
 support: https://github.com/ilyasweg-ai/ilya-umbrel-app-store/issues
 gallery: []
 releaseNotes: >-
-  Drive activity log, idle intervals, SMART counter changes and last known temperatures.
+  Long-term SMART history, attribute charts, snapshots, comparisons and CSV export.
   The isolated collector uses the host smartctl binary, block device access and SYS_ADMIN / SYS_RAWIO.
   Existing data and live I/O settings are retained.
 dependencies: []

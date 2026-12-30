@@ -29,7 +29,7 @@ services:
         import time
         import uuid
 
-        APP_VERSION = "1.8.0"
+        APP_VERSION = "1.9.0"
         HOSTROOT = "/hostroot"
         SYSTEM_PATH = "/umbrel-root"
         HOST_UMBREL_ROOT = "${UMBREL_ROOT}".rstrip("/")
@@ -889,6 +889,8 @@ services:
 
                 counts["temperatures"]=conn.execute("select count(*) from temperatures").fetchone()[0]
                 total_rows+=counts["temperatures"]
+                counts["smart_samples"]=conn.execute("select count(*) from smart_samples").fetchone()[0]
+                total_rows+=counts["smart_samples"]
                 per_disk_rows = {}
                 for table_name in ("samples", "samples_10s", "samples_60s"):
                     try:
@@ -1104,7 +1106,7 @@ services:
             global stats_cache
             with db_lock:
                 conn = sqlite3.connect(DB_PATH)
-                for table_name in ("samples", "samples_10s", "samples_60s", "disk_state", "temperatures", "drive_log", "drive_cache"):
+                for table_name in ("samples", "samples_10s", "samples_60s", "disk_state", "temperatures", "drive_log", "drive_cache", "smart_fields", "smart_samples", "smart_docs"):
                     conn.execute(f"delete from {table_name}")
                 conn.commit()
                 conn.execute("vacuum")
@@ -1432,6 +1434,10 @@ services:
                 c.execute('create index if not exists drive_events on drive_log(id,ts)')
                 c.execute('create index if not exists drive_expiry on drive_log(ts)')
 
+                c.execute('create table if not exists smart_fields(id text,idx integer,name text,primary key(id,idx)) without rowid')
+                c.execute('create table if not exists smart_samples(id text,ts integer,delay integer,vals text,alerts text,primary key(id,ts)) without rowid')
+                c.execute('create table if not exists smart_docs(id text,ts integer,doc blob,primary key(id,ts))')
+
         def interval():
             try:
                 v=int((STATE/'interval').read_text())
@@ -1441,12 +1447,15 @@ services:
                 pass
             return 60
 
-        def snapshot():
+        def snapshot(archive=False):
             delay=interval()
             try:
                 snap=json.loads((STATE/'snapshot.json').read_text())
             except (ValueError,OSError):
                 snap=dict(checked_at=None,drives=[])
+            if not archive:
+                for d in snap['drives']:
+                    d.pop('smart_doc',None)
             snap['interval_sec']=delay
             snap['stale']=not snap['checked_at'] or now_ts()-snap['checked_at']>2*delay+30
             if snap['stale']:
@@ -1460,6 +1469,8 @@ services:
             if snap['stale']:
                 return
             with db_lock,closing(sqlite3.connect(DB_PATH)) as c,c:
+                for disk in snap['drives']:
+                    save_smart(c,disk,snap['interval_sec'])
                 record_drives(c,snap)
                 c.executemany('insert or ignore into temperatures values(?,?,?,?)',
                     [(x['id'],x['checked_at'],x['temperature_c'],snap['interval_sec']) for x in snap['drives']
@@ -1489,7 +1500,7 @@ services:
                             changes.append(label+(' +'+str(b-a) if b>a else ' · счётчик уменьшился'))
                     if d['warnings']!=old.get('warnings',[]):
                         changes.extend(d['warnings'] or ['Предупреждения сняты'])
-                    entry['last']=d
+                    entry['last']={k:v for k,v in d.items() if k!='smart_doc'}
                 if entry.get('state')!=d['state'] or changes:
                     c.execute('insert into drive_log values(?,?,?,?,?)',(key,ts,d['state'],0,' · '.join(changes)))
                 entry.update(state=d['state'],ts=stamp)
@@ -1571,7 +1582,7 @@ services:
                 try:
                     stamp=(STATE/'snapshot.json').stat().st_mtime_ns
                     if stamp!=last:
-                        current=snapshot()
+                        current=snapshot(True)
                         ingest(current)
                         last=stamp
                     if current.get('checked_at') and now_ts()-current["checked_at"]<=2*interval()+30:
@@ -1643,6 +1654,152 @@ services:
             do_POST=do_PUT=do_DELETE=do_PATCH=do_OPTIONS=reject
             def log_message(self,*args):
                 pass
+
+        import csv, io, zlib
+        from datetime import datetime, timezone
+
+        MAIN_FIELDS={'start_stop':'Старт/стоп','load_cycles':'Парковки','power_cycles':'Включения',
+         'power_on_hours':'Наработка, ч','temperature_c':'Температура, °C','reallocated':'Переназначенные сектора',
+         'pending':'Нестабильные сектора','uncorrectable':'Неисправимые сектора','wear_percent':'Износ, %',
+         'remaining_percent':'Остаток ресурса, %','media_errors':'Ошибки носителя','critical_warning':'Предупреждение NVMe',
+         'spare_percent':'Резерв, %','spare_threshold':'Порог резерва, %','bytes_read':'Прочитано, ГиБ','bytes_written':'Записано, ГиБ'}
+
+        def numeric_fields(d,doc):
+            values={}
+            for k,label in MAIN_FIELDS.items():
+                v=d.get(k)
+                if type(v) in (float,int):
+                    values[label]=round(v/1073741824,4) if k.startswith('bytes_') else v
+            for row in doc.get('ata_smart_attributes',{}).get('table',[]):
+                name='ATA '+str(row.get('id'))+' '+str(row.get('name') or '')
+                for field,suffix in [('raw','RAW'),('value','VALUE'),('worst','WORST'),('thresh','THRESH')]:
+                    v=row.get(field)
+                    if field=='raw':
+                        v=(v or {}).get('value')
+                    if type(v) in (float,int):
+                        values[name+' · '+suffix]=v
+            def visit(path,v):
+                if type(v) in (float,int):
+                    values[path]=v
+                elif isinstance(v,dict):
+                    for k,x in v.items():
+                        visit(path+' / '+k,x)
+                elif isinstance(v,list):
+                    for i,x in enumerate(v,1):
+                        visit(path+' '+str(i),x)
+            visit('NVMe',doc.get('nvme_smart_health_information_log'))
+            for k,v in doc.items():
+                if k.startswith('scsi_') or k in ('temperature','power_on_time','power_cycle_count'):
+                    visit(k,v)
+            for page in doc.get('ata_device_statistics',{}).get('pages',[]):
+                for x in page.get('table',[]):
+                    visit('ATA stats / '+str(x.get('name')),x.get('value'))
+            return values
+
+        def save_smart(c,d,delay):
+            doc=d.get('smart_doc')
+            if not doc or d['state']!='ok':
+                return
+            key,ts=d['id'],d['checked_at']
+            vals=numeric_fields(d,doc)
+            fields=[r[0] for r in c.execute('select name from smart_fields where id=? order by idx',(key,))]
+            extra=[k for k in vals if k not in fields]
+            if extra:
+                c.executemany('insert into smart_fields values(?,?,?)',[(key,i,k) for i,k in enumerate(extra,len(fields))])
+                fields.extend(extra)
+            data=json.dumps([vals.get(k) for k in fields],separators=(',',':'))
+            alerts=list(d['warnings'])
+            for row in doc.get('ata_smart_attributes',{}).get('table',[]):
+                if row.get('id') in (187,199) and (row.get('raw') or {}).get('value'):
+                    alerts.append(str(row.get('name'))+' · '+str(row['raw']['value']))
+            packed=zlib.compress(json.dumps(doc,separators=(',',':')).encode())
+            if not c.execute('insert or ignore into smart_samples values(?,?,?,?,?)',(key,ts,delay,data,json.dumps(alerts))).rowcount:
+                return
+            c.execute('insert into smart_docs values(?,?,?)',(key,ts,packed))
+
+        def archive_rows(c,key,start,end):
+            while start<=end:
+                batch=c.execute('select ts,delay,vals,alerts from smart_samples where id=? and ts between ? and ? order by ts limit 512',(key,start,end)).fetchall()
+                if not batch:
+                    break
+                yield from batch
+                start=batch[-1][0]+1
+
+        def archive_api(handler,q):
+            get=lambda k,default='':q.get(k,[default])[0]
+            key=get('id')
+            if not re.fullmatch('[a-f0-9]{32}',key) or not all(re.fullmatch('[0-9]{1,11}',get(k,'0')) for k in ('start','end','metric','doc')):
+                return handler.send_error(400)
+            start,end,idx=int(get('start','0')),int(get('end',str(now_ts()))),int(get('metric','0'))
+            if end<start:
+                return handler.send_error(400)
+            with closing(sqlite3.connect(DB_PATH)) as c:
+                if get('doc'):
+                    row=c.execute('select doc from smart_docs where id=? and ts=?',(key,int(get('doc')))).fetchone()
+                    return handler.send_json(json.loads(zlib.decompress(row[0]))) if row else handler.send_error(404)
+                fields=[r[0] for r in c.execute('select name from smart_fields where id=? order by idx',(key,))]
+                if idx>=max(1,len(fields)):
+                    return handler.send_error(400)
+                if get('csv')=='1':
+                    handler.send_response(200)
+                    handler.send_header('Content-Type','text/csv; charset=utf-8')
+                    handler.send_header('Content-Disposition','attachment; filename="SMART-'+key[:10]+'.csv"')
+                    handler.send_header('Cache-Control','no-store')
+                    handler.end_headers()
+                    buf=io.StringIO()
+                    buf.write(chr(65279))
+                    writer=csv.writer(buf,delimiter=';')
+                    def safe(v):
+                        return "'"+v if v.lstrip().startswith(('=','+','-','@')) else v
+                    writer.writerow(['UTC','Предупреждения']+list(map(safe,fields)))
+                    for ts,delay,raw,alerts in archive_rows(c,key,start,end):
+                        vals=json.loads(raw)
+                        writer.writerow([datetime.fromtimestamp(ts,timezone.utc).isoformat(),safe(' | '.join(json.loads(alerts)))]+vals[:len(fields)]+[None]*(len(fields)-len(vals)))
+                        if buf.tell()>65536:
+                            handler.wfile.write(buf.getvalue().encode())
+                            buf.seek(0)
+                            buf.truncate()
+                    handler.wfile.write(buf.getvalue().encode())
+                    return
+                args=(key,start,end)
+                count=c.execute('select count(*) from smart_samples where id=? and ts between ? and ?',args).fetchone()[0]
+                stride=max(1,(count+799)//800)
+                points=[]
+                events=[]
+                first=last=None
+                resets=set()
+                counters=[i for i,k in enumerate(fields) if k in COUNTERS.values()]
+                observed={}
+                previous=c.execute('select alerts from smart_samples where id=? and ts<? order by ts desc limit 1',(key,start)).fetchone()
+                prev=previous[0] if previous else '[]'
+                bucket=[]
+                def flush():
+                    if bucket:
+                        points.extend(sorted(set([bucket[0],bucket[-1],min(bucket,key=lambda p:p[1]),max(bucket,key=lambda p:p[1])])))
+                        bucket.clear()
+                for i,(ts,delay,raw,alerts) in enumerate(archive_rows(c,*args)):
+                    vals=json.loads(raw)
+                    for n in counters:
+                        if n<len(vals) and vals[n] is not None:
+                            if n in observed and vals[n]<observed[n]:
+                                resets.add(n)
+                            observed[n]=vals[n]
+                    last=[ts,vals]
+                    if first is None:
+                        first=last
+                    if alerts!=prev or (i==0 and alerts!='[]'):
+                        current_alerts=json.loads(alerts)
+                        removed=[v for v in json.loads(prev) if v not in current_alerts]
+                        events.append([ts,current_alerts,alerts==prev,removed])
+                        prev=alerts
+                    if idx<len(vals) and vals[idx] is not None:
+                        bucket.append((ts,vals[idx],delay))
+                    if (i+1)%stride==0:
+                        flush()
+                flush()
+                return handler.send_json(dict(fields=fields,first=first,last=last,count=count,points=points,
+                    events=events[-200:][::-1],event_count=len(events),stride=stride,resets=list(resets)))
+
 
         HTML = """<!doctype html>
         <html lang="ru">
@@ -1736,6 +1893,24 @@ services:
         #physical .name{overflow-wrap:anywhere}
         #physical .top>div:first-child{min-width:0}
         #physical .degree{font-size:20px}
+        #archive{width:min(980px,96vw);max-height:91vh;background:#0f172a;color:#e2e8f0;border:1px solid #334155;padding:22px;border-radius:22px;color-scheme:dark}
+        #archive::backdrop{background:rgba(2,6,23,.8)}
+        #archive .toolbar{display:flex;flex-wrap:wrap;gap:12px;margin:14px 0}
+        #archive input{border:1px solid #334155;background:#020617;color:#dbeafe;border-radius:9px;padding:8px;font:inherit}
+        #archive label,#archive p,#arEvents{color:#a7bbd9;font-size:13px;line-height:1.55}
+        #archive a,#archive summary{cursor:pointer;color:#7dd3fc;font-size:14px}
+        #archive details{margin-top:18px}
+        #arField{flex:1;min-width:0;max-width:100%;text-overflow:ellipsis}
+        #arPlot{width:100%;height:205px;display:block;cursor:crosshair;background:#070e20;border-radius:12px}
+        #archive .arScroll{max-height:320px;overflow:auto;border:1px solid #263549;border-radius:12px}
+        #archive table{width:100%;font-size:13px;border-spacing:0;font-variant-numeric:tabular-nums}
+        #archive th,#archive td{text-align:right;white-space:nowrap;padding:9px 12px;border-bottom:1px solid #22314b}
+        #archive th{position:sticky;top:0;background:#172439;color:#a7bbd9}
+        #archive th:first-child,#archive td:first-child{text-align:left}
+        #archive tbody tr{cursor:pointer}
+        #archive tbody tr:hover,#archive tr.picked{background:#12354c;color:#8ee7fe}
+        #arEvents div{padding:10px 0;border-bottom:1px solid #263549;overflow-wrap:anywhere}
+        @media(max-width:550px){#archive{padding:12px}#arField{flex-basis:100%}#archive .toolbar{gap:7px}}
         </style>
         </head>
         <body>
@@ -1759,6 +1934,30 @@ services:
             <div class="modalHead"><b id="logTitle"></b><button class="close" onclick="this.closest('dialog').close()">Закрыть</button></div>
             <div class="toolbar"><select id="logRange" class="pill" aria-label="Период журнала"><option value="86400">24 часа</option><option value="604800">7 дней</option><option value="2592000">30 дней</option></select><button class="btn" id="logReload">Обновить</button></div>
             <div id="logRows"></div>
+          </dialog>
+          <dialog id="archive">
+            <div class="modalHead"><b id="arTitle"></b><button class="close" onclick="this.closest('dialog').close()">Закрыть</button></div>
+            <div class="toolbar">
+              <select class="pill" id="arSpan" aria-label="Интервал сравнения">
+                <option value="1">24 часа</option><option value="7" selected>7 дней</option><option value="30">30 дней</option><option value="365">365 дней</option><option value="0">Всё время</option><option value="custom">Свои даты</option>
+              </select>
+              <label>С <input type="date" id="arFrom"></label>
+              <label>По <input type="date" id="arTo"></label>
+              <button class="btn" id="arGo">Сравнить</button>
+            </div>
+            <p id="arStatus" role="status"></p>
+            <section id="arBody" hidden>
+              <div id="arRates" class="gaps"></div>
+              <div class="toolbar">
+                <select id="arField" class="pill" aria-label="Атрибут SMART"></select>
+                <a id="arCSV" class="btn" download>Скачать CSV</a>
+              </div>
+              <canvas id="arPlot"></canvas><p id="arPoint"></p><p>Нажми на график, чтобы скачать JSON ближайшей показанной точки. В CSV входят все замеры за период.</p>
+              <div class="toolbar"><b>Сравнение замеров</b><a id="arFirst" download="SMART-start.json">Первый JSON</a><a id="arLast" download="SMART-end.json">Последний JSON</a></div>
+              <div class="arScroll"><table><thead><tr><th>Атрибут</th><th>Начало</th><th>Конец</th><th>Изменение</th></tr></thead><tbody id="arRows"></tbody></table></div>
+              <details><summary id="arAlerts"></summary><div id="arEvents"></div></details>
+              <p>Паузы в опросе не считаются нулями. RAW зависит от производителя. Для счётчиков среднее за сутки рассчитано по разнице между замерами.</p>
+            </section>
           </dialog>
           <div class="footer" id="updated"></div>
         </div>
@@ -1868,7 +2067,7 @@ services:
         async function clearHistory(){
           const totalMb = latestHistoryStats ? latestHistoryStats.db_size_mb : 0;
           const rows = latestHistoryStats ? latestHistoryStats.total_rows : 0;
-          const ok = confirm("Стереть историю дисков, включая температуры и журнал активности?\\n\\nБудет удалено примерно: "+totalMb+" MB\\nЗаписей: "+rows+"\\n\\nТекущие карточки дисков останутся, но графики начнутся заново.");
+          const ok = confirm("Стереть историю дисков, включая весь архив SMART, температуры и журнал активности?\\n\\nБудет удалено примерно: "+totalMb+" MB\\nЗаписей: "+rows+"\\n\\nТекущие карточки дисков останутся, но графики начнутся заново.");
           if(!ok)return;
           const r=await fetch("api/history/clear",{method:"POST",headers:{"X-Disk-Status":"ui"}});
           const d=await r.json();
@@ -2266,7 +2465,7 @@ services:
           return '<article class="card"><div class="top"><div><div class="name">'+t(d.model||'Модель неизвестна')+'</div><div class="badge">'+t(d.kind)+' · '+t(d.transport)+' · '+t(current.device)+'</div></div><div class="degree" style="color:'+tempColor+'">'+(temp==null?'н/д':(oldStamp?'арх. ':'')+temp+' °C')+'</div></div>'+
           '<div style="color:'+color+'">SMART · '+(cached?'было · ':'')+status+'</div><div class="mini">'+(names.length?names.join(' / ')+'<br>':'')+t(states[current.state]||current.state)+' · '+fmtTs(current.checked_at)+(cached?'<br>Архив SMART · '+fmtTs(d.checked_at):'')+(oldStamp&&temp!=null?'<br>Последняя температура · '+fmtTs(oldStamp):'')+'<br>'+t(d.mode||'Режим н/д')+' · ID '+t(d.id.slice(0,10))+'</div>'+
           '<div class="ioLine" data-io="'+t(d.id)+'">'+activityLine(current)+'</div><dl>'+rows.map(r=>'<dt>'+r[0]+'</dt><dd>'+r[1]+'</dd>').join('')+'</dl><div class="notice">'+d.warnings.map(t).join('<br>')+'</div>'+
-          '<button class="btn" data-temp="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>История температуры</button><button class="btn" data-log="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>Журнал активности</button></article>';
+          '<button class="btn" data-temp="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>История температуры</button><button class="btn" data-log="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>Журнал активности</button><button class="btn" data-archive="'+t(d.id)+'" '+(d.state==='duplicate_id'?'disabled':'')+'>История SMART</button></article>';
         }
         async function loadSmart(){
           try{
@@ -2288,6 +2487,11 @@ services:
               logKey=btn.dataset.log;
               elSmart('logTitle').textContent='Журнал · '+(s.drives[i].model||s.drives[i].device);
               elSmart('journal').showModal();showLog();
+            });
+            elSmart('physical').querySelectorAll('[data-archive]').forEach((btn,i)=>btn.onclick=()=>{
+              historyKey=btn.dataset.archive;arIndex=0;
+              ar('Title').textContent='История SMART · '+(s.drives[i].model||s.drives[i].device)+' · '+s.drives[i].device;
+              ar('Span').value='7';arPeriod();elSmart('archive').showModal();loadArchive();
             });
             if(dlg.open)loadTemps();
           }catch(e){elSmart('checkTime').textContent='Ошибка связи со SMART'}
@@ -2345,6 +2549,105 @@ services:
         plot.onpointermove=e=>{cancelAnimationFrame(frame);frame=requestAnimationFrame(()=>paintTemps(e.offsetX))};
         plot.onpointerleave=()=>paintTemps();
         window.addEventListener('resize',()=>paintTemps());
+        const ar=id=>elSmart('ar'+id);
+        let historyKey='',arRequest=0,arData=null,arIndex=0;
+        const arNum=v=>v==null?'—':Number(v).toLocaleString('ru-RU',{maximumFractionDigits:4});
+        function arDate(dt){
+          return new Date(dt.getTime()-dt.getTimezoneOffset()*60000).toISOString().slice(0,10);
+        }
+        function arPeriod(){
+          const span=ar('Span').value,now=new Date();
+          if(span==='custom')return;
+          ar('From').value=span==='0'?'':arDate(new Date(now.getTime()-Number(span)*86400000));
+          ar('To').value=arDate(now);
+        }
+        function renderArchive(data,base){
+          const [a,start]=data.first,[b,end]=data.last,days=(b-a)/86400;
+          ar('Status').textContent=fmtTs(a)+' → '+fmtTs(b)+' · замеров '+arNum(data.count)+(a===b?' · нужен ещё один замер для сравнения':'');
+          ar('CSV').href=base+'&csv=1';
+          ar('First').href=base+'&doc='+a;
+          ar('Last').href=base+'&doc='+b;
+          ar('Field').innerHTML=data.fields.map((name,i)=>'<option value="'+i+'">'+t(name)+'</option>').join('');
+          ar('Field').value=String(arIndex);
+          ar('Rates').innerHTML=['Старт/стоп','Парковки','Включения'].map(name=>{
+            const i=data.fields.indexOf(name);
+            if(i<0)return '';
+            const delta=end[i]-start[i];
+            const ok=!data.resets.includes(i)&&days>0&&start[i]!=null&&end[i]!=null&&delta>=0;
+            return '<div>'+name+' / сутки<strong>'+(ok?arNum(Math.round(delta/days*100)/100):'—')+'</strong></div>';
+          }).join('');
+          ar('Rows').innerHTML=data.fields.map((name,i)=>{
+            const x=start[i],y=end[i],diff=x==null||y==null||a===b?null:y-x;
+            return '<tr data-field="'+i+'" class="'+(i===arIndex?'picked':'')+'"><td>'+t(name)+'</td><td>'+arNum(x)+'</td><td>'+arNum(y)+'</td><td>'+(data.resets.includes(i)?'Снижение счётчика':(diff>0?'+':'')+arNum(diff))+'</td></tr>';
+          }).join('');
+          ar('Alerts').textContent='Предупреждения SMART · записей '+data.event_count+(data.event_count>200?' · последние 200':'');
+          ar('Events').innerHTML=data.events.map(([ts,alerts,initial,removed])=>'<div>'+fmtTs(ts)+(initial?' · в начале периода':'')+'<br>'+(alerts.length?alerts.map(t).join('<br>'):'Предупреждений больше нет')+removed.map(x=>'<br>Снято или изменилось · '+t(x)).join('')+'</div>').join('')||'За выбранное время предупреждений не зарегистрировано.';
+          ar('Body').hidden=false;
+          drawArchive();
+        }
+        async function loadArchive(){
+          const rev=++arRequest,span=ar('Span').value;
+          ar('Body').hidden=true;arData=null;
+          const now=Math.floor(Date.now()/1000);
+          let a=span==='0'?0:now-Number(span)*86400,b=now;
+          if(span==='custom'){
+            a=new Date(ar('From').value+'T00:00:00').getTime()/1000;
+            b=new Date(ar('To').value+'T23:59:59').getTime()/1000;
+          }
+          if(!(b>=a&&a>=0)){ar('Status').textContent='Укажи обе даты в хронологическом порядке.';return}
+          const base='api/smart/archive?id='+encodeURIComponent(historyKey)+'&start='+a+'&end='+b;
+          ar('Status').textContent='Загружаю историю…';
+          try{
+            const response=await fetch(base+'&metric='+arIndex,{cache:'no-store'});
+            if(!response.ok)throw Error();
+            const data=await response.json();
+            if(rev!==arRequest)return;
+            if(!data.first){ar('Status').textContent='За этот период нет успешных замеров. История SMART собирается с версии 1.9.0.';return}
+            arData=data;renderArchive(data,base);
+          }catch(e){if(rev===arRequest)ar('Status').textContent='Ошибка чтения истории SMART.'}
+        }
+        function drawArchive(px){
+          if(!arData||!elSmart('archive').open)return;
+          const canvas=ar('Plot'),ctx=canvas.getContext('2d'),w=canvas.clientWidth,h=canvas.clientHeight,r=devicePixelRatio;
+          canvas.width=w*r;canvas.height=h*r;ctx.scale(r,r);
+          const pts=arData.points;
+          if(!pts.length){ar('Point').textContent='Атрибут отсутствовал в выбранном периоде.';return}
+          const a=arData.first[0],b=arData.last[0],vals=pts.map(p=>p[1]),lo=Math.min(...vals),hi=Math.max(...vals);
+          const x=p=>a===b?w/2:18+(w-36)*(p[0]-a)/(b-a);
+          const y=p=>hi===lo?h/2:35+(h-75)*(hi-p[1])/(hi-lo);
+          ctx.font='12px system-ui';ctx.fillStyle='#9fb7d2';ctx.strokeStyle='#1f314a';
+          for(let i=0;i<4;i++){const j=35+i*(h-75)/3;ctx.beginPath();ctx.moveTo(18,j);ctx.lineTo(w-18,j);ctx.stroke()}
+          ctx.fillText('Макс. '+arNum(hi),16,20);
+          ctx.textAlign='right';ctx.fillText('Мин. '+arNum(lo),w-16,20);
+          const label=ts=>b-a>86400?new Date(ts*1000).toLocaleDateString('ru-RU'):new Date(ts*1000).toLocaleTimeString('ru-RU');
+          ctx.fillText(label(b),w-16,h-10);ctx.textAlign='left';ctx.fillText(label(a),16,h-10);
+          let prev=null,near=pts[pts.length-1];
+          ctx.lineWidth=2;ctx.strokeStyle='#48d4c3';ctx.beginPath();
+          for(const p of pts){
+            if(!prev||p[0]-prev[0]>1.8*Math.max(p[2],prev[2])*arData.stride)ctx.moveTo(x(p)-1,y(p));
+            ctx.lineTo(x(p),y(p));prev=p;
+            if(px!=null&&Math.abs(x(p)-px)<Math.abs(x(near)-px))near=p;
+          }
+          ctx.stroke();ctx.fillStyle='#b8fff6';ctx.beginPath();ctx.arc(x(near),y(near),4,0,Math.PI*2);ctx.fill();
+          ar('Point').textContent=fmtTs(near[0])+' · '+arNum(near[1])+(arData.stride>1?' · график сокращён с сохранением экстремумов':'');
+        }
+        ar('Plot').onpointermove=e=>drawArchive(e.offsetX);
+        ar('Plot').onclick=e=>{
+          if(!arData||!arData.points.length)return;
+          const w=ar('Plot').clientWidth,ts=arData.first[0]+(e.offsetX-18)/(w-36)*(arData.last[0]-arData.first[0]);
+          const p=arData.points.reduce((best,p)=>Math.abs(p[0]-ts)<Math.abs(best[0]-ts)?p:best);
+          const link=document.createElement('a');
+          link.href='api/smart/archive?id='+encodeURIComponent(historyKey)+'&doc='+p[0];
+          link.download='SMART-'+p[0]+'.json';link.click();
+        };
+        ar('Plot').onpointerleave=()=>drawArchive();
+        window.addEventListener('resize',()=>drawArchive());
+        ar('From').onchange=ar('To').onchange=()=>{ar('Span').value='custom';ar('Go').textContent='Сравнить'};
+        ar('Span').onchange=()=>{arPeriod();if(ar('Span').value!=='custom')loadArchive()};
+        ar('Go').onclick=()=>loadArchive();
+        ar('Field').onchange=()=>{arIndex=Number(ar('Field').value);loadArchive()};
+        ar('Rows').onclick=e=>{const row=e.target.closest('tr');if(row){arIndex=Number(row.dataset.field);loadArchive()}};
+
         loadSmart();setInterval(loadSmart,3000);
 
         load();
@@ -2413,6 +2716,8 @@ services:
 
                 if path == "/api/smart":
                     return self.send_json(dashboard())
+                if path == "/api/smart/archive":
+                    return archive_api(self,query)
                 if path == "/api/smart/log":
                     data=drive_log(query.get("id",[""])[0],query.get("range",["86400"])[0])
                     return self.send_json(data) if data else self.send_error(400)
@@ -2707,6 +3012,9 @@ services:
             info=metrics(doc,code,typ)
             if basis=='session':
                 info['warnings'].append('Нет надёжного постоянного ID')
+            # Keep all returned health data without hardware identifiers.
+            if doc:
+                info['smart_doc']={k:v for k,v in doc.items() if k not in ('serial_number','wwn','scsi_naa','logical_unit_id','nvme_ieee_oui_identifier')}
             return dict(info,id=ident,id_source=basis,device='/dev/'+name,model=model,kind=typ,
                 transport='NVMe' if nv else 'USB' if vid else 'ATA/SCSI',mode=mode,state=state,diskseq=seq,
                 checked_at=int(time.time()),partitions=[x.name for x in p.glob(name+'*') if (x/'partition').exists()])
